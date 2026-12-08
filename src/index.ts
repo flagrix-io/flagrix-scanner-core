@@ -9,6 +9,7 @@ export type {
   GitHubRepoInfo,
   GitHubFinding,
   FindingEvidence,
+  ExecutedConfigFloor,
   GitHubScanResult,
   SkipReason,
   SkippedFile,
@@ -61,6 +62,8 @@ export {
   calculateSignalContributions,
   getSeverityWeight,
   getRiskLevel,
+  getExecutedConfigFloor,
+  isExecutedConfig,
 } from "./utils/risk-calculator.js"
 export type { SignalContribution } from "./utils/risk-calculator.js"
 export {

@@ -99,15 +99,17 @@ export function getRiskLevel(
 }
 
 /**
- * Configs a tool loads and runs as code the moment it starts, with nobody
- * choosing to run them: bundler, CSS, lint and test configs
- * (`tailwind.config.js`, `next.config.mjs`, `vite.config.ts`,
- * `.eslintrc.cjs`), which `npm run dev` or a build executes, and committed
- * git hooks, which a commit executes. PolinRider-style loaders are appended
- * to exactly these files.
+ * Configs a tool loads and runs as code when a workspace or command starts:
+ * bundler, CSS, lint and test configs (`tailwind.config.js`, `next.config.mjs`,
+ * `vite.config.ts`, `.eslintrc.cjs`), root npm 12 `.npm-extension.{mjs,cjs}`,
+ * direnv `.envrc`, Claude Code / MCP tool configs (`.claude/settings*.json`,
+ * `.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp_config.json`,
+ * `.gemini/settings.json`, etc.), and committed git hooks, which a commit
+ * executes. PolinRider-style loaders and agent-config attacks live in these
+ * files.
  */
 const EXECUTED_CONFIG =
-  /(?:^|\/)[\w.-]*\.config\.[cm]?[jt]s$|(?:^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|mocharc)\.[cm]?js$|(?:^|\/)\.(?:githooks|husky)\/[\w-]+$/
+  /(?:^|\/)[\w.-]*\.config\.[cm]?[jt]s$|(?:^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|mocharc)\.[cm]?js$|^\.npm-extension\.[mc]js$|(?:^|\/)\.envrc$|(?:^|\/)\.claude\/settings(?:\.local)?\.json$|(?:^|\/)(?:\.mcp\.json|\.(?:cursor|amazonq|gemini|windsurf|roo|kiro|vscode)\/(?:mcp|mcp_config)\.json|\.gemini\/settings\.json)$|(?:^|\/)\.(?:githooks|husky)\/[\w-]+$/
 
 export function isExecutedConfig(path: string): boolean {
   return EXECUTED_CONFIG.test(path)
@@ -120,16 +122,39 @@ export function isExecutedConfig(path: string): boolean {
  * the verdict said low about a file the reader's next command executes. A
  * high or critical finding of medium or high confidence in such a file makes
  * the verdict at least medium. Low-confidence heuristics stay in the score,
- * and a leaked credential says the config exposes a secret, not that it runs
- * anything, so those do not raise the floor.
+ * and findings that don't themselves execute code (leaked credentials or
+ * permission-policy entries like `CLAUDE_SETTINGS_BROAD_BASH_ALLOW`) do not
+ * raise the floor.
  */
-function raisesExecutedConfigFloor(
+export function raisesExecutedConfigFloor(
   finding: GitHubFinding,
-  executedConfig: (path: string) => boolean
+  executedConfig: (path: string) => boolean = isExecutedConfig
 ): boolean {
   if (finding.severity !== "high" && finding.severity !== "critical") return false
   if ((finding.confidence ?? "high") === "low") return false
   if (finding.type === "HARDCODED_SECRETS" || finding.type === "INSECURE_CONFIGURATION") return false
   if (finding.pattern?.startsWith("HARDCODED_")) return false
+  if (finding.pattern === "CLAUDE_SETTINGS_BROAD_BASH_ALLOW") return false
   return finding.file !== undefined && executedConfig(finding.file)
+}
+
+/**
+ * Return the executed-config files that raised a `< low` score to `"medium"`,
+ * or `null` when the score (or a critical-high floor) already determined the
+ * verdict.
+ */
+export function getExecutedConfigFloor(
+  score: number,
+  riskLevel: RiskLevel,
+  findings: readonly GitHubFinding[],
+  executedConfig: (path: string) => boolean = isExecutedConfig
+): { files: string[] } | null {
+  if (riskLevel !== "medium" || score >= RISK_THRESHOLDS.low) return null
+  const files = new Set<string>()
+  for (const finding of findings) {
+    if (finding.file && raisesExecutedConfigFloor(finding, executedConfig)) {
+      files.add(finding.file)
+    }
+  }
+  return { files: [...files] }
 }
