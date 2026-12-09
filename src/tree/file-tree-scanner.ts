@@ -2967,6 +2967,23 @@ export async function scanFileTree(
       return resolved?.path
     }
     const blobExists = (path: string) => blobsByPath.has(path)
+    const blobExistsForInstallHooks = (path: string) => blobsByPath.has(path) || treeTruncated
+    {
+      const canonical = source.kind !== "github"
+      const names = new Set<string>()
+      const byName = new Map<string, string[]>()
+      for (const path of [...blobsByPath.keys(), ...(options.symlinks?.keys() ?? [])]) {
+        const name = treeBaseName(path, canonical)
+        names.add(name)
+        const list = byName.get(name)
+        if (list) list.push(path)
+        else byName.set(name, [path])
+      }
+      const tree: TreeNames = { names, byName, canonical }
+      TREE_NAMES.set(blobExists, tree)
+      // With a truncated tree every path counts as present, so no filter.
+      if (!treeTruncated) TREE_NAMES.set(blobExistsForInstallHooks, tree)
+    }
     for (let depth = 0; depth < MAX_INSTALL_HOOK_IMPORT_DEPTH && hasClosureRoots(); depth++) {
       let queuedMore = false
       const seenGroupKey = new Set<string>()
@@ -3004,7 +3021,7 @@ export async function scanFileTree(
       findings,
       installHooks,
       scannedContent,
-      (path) => blobsByPath.has(path) || treeTruncated,
+      blobExistsForInstallHooks,
       resolveBlobPathSilently,
       projectRoots,
       scriptParseCache
@@ -3465,6 +3482,85 @@ interface ParsedScriptRefs {
   rawCommands: string[]
   /** See `ImportLookups`, one per tree lookup function. */
   importLookups?: WeakMap<(path: string) => boolean, ImportLookups>
+  /** `shellIncludes` then `rawCommands`, built once. */
+  shellRefs?: Array<{ ref: string; include: boolean }>
+  /** See `ShellLookups`, one per tree lookup function. */
+  shellLookups?: WeakMap<(path: string) => boolean, ShellLookups>
+}
+
+/**
+ * Shell refs of a script that can point at a file in the tree (`live`, by
+ * index into `shellRefs`), and where each resolves from the bases that don't
+ * depend on the working dir (the script's folder, its project root, the
+ * tree root): a path, `null` for nothing, or `undefined` before the first
+ * lookup. `contents` and `size` record the read files the `null` results
+ * were checked against.
+ */
+interface ShellLookups {
+  live: number[]
+  fromScript: Array<string | null | undefined>
+  /** Per working dir: the live refs (by position in `live`) found from it. */
+  fromCwd: Map<string, Map<number, string>>
+  /**
+   * Live refs that name a tree path from some working dir, keyed by
+   * `${up}\0${dir the ref must be joined to}`, with the `up` counts used.
+   * Built once per script, so a working dir only checks refs that can hit.
+   */
+  byDir?: { index: Map<string, Array<{ k: number; rest: string }>>; ups: number[] }
+  contents?: ReadonlyMap<string, string>
+  size: number
+}
+
+/**
+ * File names in a scanned tree, per tree lookup function. A shell ref whose
+ * last segment matches no file or symlink in the tree can't lead anywhere,
+ * so the walk skips it without a lookup.
+ */
+const TREE_NAMES = new WeakMap<(path: string) => boolean, TreeNames>()
+
+interface TreeNames {
+  names: Set<string>
+  /** Tree paths (files and symlinks) by file name. */
+  byName: Map<string, string[]>
+  canonical: boolean
+}
+
+/**
+ * A shell ref as "go up `up` folders, then `rest`", so it can be joined to
+ * any working dir without re-parsing. `null` for refs that can't name a file
+ * in the tree (absolute, `~`, URLs).
+ */
+function splitShellRef(raw: string): { up: number; rest: string } | null {
+  const target = raw.replace(/\\+$/, "")
+  if (!target || /^[-/~$]/.test(target) || target.includes("://")) return null
+  let up = 0
+  const segments: string[] = []
+  for (const segment of target.split("/")) {
+    if (segment === "" || segment === ".") continue
+    if (segment === "..") {
+      if (segments.length > 0) segments.pop()
+      else up++
+    } else {
+      segments.push(segment)
+    }
+  }
+  return segments.length > 0 ? { up, rest: segments.join("/") } : null
+}
+
+function parentFolder(dir: string, up: number): string | null {
+  let current = dir
+  for (let i = 0; i < up; i++) {
+    if (current === "") return null
+    const slash = current.lastIndexOf("/")
+    current = slash === -1 ? "" : current.slice(0, slash)
+  }
+  return current
+}
+
+function treeBaseName(path: string, canonical: boolean): string {
+  const trimmed = path.replace(/\/+$/, "")
+  const base = trimmed.slice(trimmed.lastIndexOf("/") + 1)
+  return canonical ? canonicalizePathSegment(base) : base
 }
 
 /**
@@ -3531,6 +3627,49 @@ const MAX_CLOSURE_PENDING = 1_024
 // only the first references of each kind in a script get it. A later one
 // that isn't found by exact path marks the walk as incomplete.
 const MAX_RESOLVED_REFS = 1_024
+// (file, working dir) pairs one walk expands.
+const MAX_CLOSURE_EXPANSIONS = 4_096
+
+function shellLookupsFor(
+  parsed: ParsedScriptRefs,
+  refs: ReadonlyArray<{ ref: string }>,
+  inRepository: (path: string) => boolean
+): ShellLookups {
+  parsed.shellLookups ??= new WeakMap()
+  let shell = parsed.shellLookups.get(inRepository)
+  if (!shell) {
+    const tree = TREE_NAMES.get(inRepository)
+    const live: number[] = []
+    for (let i = 0; i < refs.length; i++) {
+      const name = treeBaseName(refs[i]!.ref, tree?.canonical ?? false)
+      if (!tree || name === "" || name === "." || name === ".." || tree.names.has(name)) live.push(i)
+    }
+    shell = { live, fromScript: new Array(live.length), fromCwd: new Map(), size: -1 }
+    if (tree) {
+      const index = new Map<string, Array<{ k: number; rest: string }>>()
+      const ups = new Set<number>()
+      for (let k = 0; k < live.length; k++) {
+        const split = splitShellRef(refs[live[k]!]!.ref)
+        if (!split) continue
+        const paths = tree.byName.get(treeBaseName(split.rest, tree.canonical)) ?? []
+        for (const treePath of paths) {
+          let dir: string
+          if (treePath === split.rest) dir = ""
+          else if (treePath.endsWith(`/${split.rest}`)) dir = treePath.slice(0, -split.rest.length - 1)
+          else continue
+          const key = `${split.up}\0${dir}`
+          const list = index.get(key)
+          if (list) list.push({ k, rest: split.rest })
+          else index.set(key, [{ k, rest: split.rest }])
+          ups.add(split.up)
+        }
+      }
+      shell.byDir = { index, ups: [...ups] }
+    }
+    parsed.shellLookups.set(inRepository, shell)
+  }
+  return shell
+}
 
 interface ClosureResult {
   paths: string[]
@@ -3589,14 +3728,27 @@ function localScriptClosureInvocations(
     // A seed that isn't in the tree has nothing to walk.
     else if (resolvePath && i >= MAX_RESOLVED_REFS) truncated = true
   })
-  let expandedStates = 0
-  const maxExpandedStates = MAX_INSTALL_HOOK_FILES * 4
-  while (head < pending.length && expandedStates < maxExpandedStates) {
+  // The budget counts distinct files, so one script run from many working
+  // dirs can't use it up. `MAX_CLOSURE_EXPANSIONS` bounds the (file, dir) pairs.
+  const expandedPaths = new Set<string>()
+  const maxExpandedPaths = MAX_INSTALL_HOOK_FILES * 4
+  let expansions = 0
+  while (head < pending.length) {
     const { path, cwd } = pending[head++]!
     seenPaths.add(path)
     const content = contents.get(path)
     if (content === undefined) continue
-    expandedStates++
+    if (!expandedPaths.has(path)) {
+      if (expandedPaths.size >= maxExpandedPaths) {
+        truncated = true
+        continue
+      }
+      expandedPaths.add(path)
+    }
+    if (++expansions > MAX_CLOSURE_EXPANSIONS) {
+      truncated = true
+      break
+    }
     const parsed = parseScriptRefs(path, content, parseCache)
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
 
@@ -3652,44 +3804,112 @@ function localScriptClosureInvocations(
     }
 
     if (parsed.isShell) {
-      const shellBases: string[] = []
-      const addShellBase = (base: string) => {
-        if (!shellBases.includes(base)) shellBases.push(base)
-      }
       // Shell `source` and nested commands resolve relative to the invoking
       // working directory first, falling back to the script's own directory,
       // enclosing project root, and tree root when not found there.
-      if (cwd !== undefined) addShellBase(cwd)
-      addShellBase(dir)
+      const scriptBases: string[] = []
+      const addBase = (base: string) => {
+        if (!scriptBases.includes(base)) scriptBases.push(base)
+      }
+      addBase(dir)
       const enclosing = enclosingProjectRoot(path, rootIndex)
-      if (enclosing !== null) addShellBase(enclosing)
-      addShellBase("")
-
-      const refs = [
+      if (enclosing !== null) addBase(enclosing)
+      addBase("")
+      // The working dir comes first unless it is the script's own folder.
+      const cwdBase = cwd !== undefined && cwd !== dir ? cwd : undefined
+      const refs = (parsed.shellRefs ??= [
         ...parsed.shellIncludes.map((ref) => ({ ref, include: true })),
         ...parsed.rawCommands.map((ref) => ({ ref, include: false })),
-      ]
-      // Shell refs resolve against the working dir, so they can't be cached
-      // per script like imports. Only the first ones are followed; a script
-      // with more is marked as not fully walked.
-      for (let i = 0; i < refs.length; i++) {
-        if (queueFull() || i >= MAX_RESOLVED_REFS) {
+      ])
+      const shell = inRepository && parseCache ? shellLookupsFor(parsed, refs, inRepository) : undefined
+      if (shell && !(shell.contents === contents && shell.size === contents.size)) {
+        // More files have been read: look up the refs that found nothing again.
+        for (let k = 0; k < shell.fromScript.length; k++) {
+          if (shell.fromScript[k] === null) shell.fromScript[k] = undefined
+        }
+        shell.fromCwd.clear()
+        shell.contents = contents
+        shell.size = contents.size
+      }
+      const count = shell ? shell.live.length : refs.length
+      const usableRef = (candidate: string | null, include: boolean): candidate is string =>
+        candidate !== null && (include || !/(?:^|\/)node_modules\//.test(candidate))
+      let fromCwd: Map<number, string> | undefined
+      if (shell && cwdBase !== undefined) {
+        // Look every live ref up from this working dir once, keeping only hits.
+        fromCwd = shell.fromCwd.get(cwdBase)
+        if (!fromCwd) {
+          const hits = new Map<number, string>()
+          const tryRef = (k: number, candidate: string | null) => {
+            if (hits.has(k) || !usableRef(candidate, refs[shell!.live[k]!]!.include)) return
+            const found = pickExisting(candidate, k < MAX_RESOLVED_REFS)
+            if (found) hits.set(k, found)
+          }
+          if (shell.byDir) {
+            // Exact paths: only refs that name a tree path from this dir.
+            for (const up of shell.byDir.ups) {
+              const parent = parentFolder(cwdBase, up)
+              if (parent === null) continue
+              for (const { k, rest } of shell.byDir.index.get(`${up}\0${parent}`) ?? []) {
+                tryRef(k, parent ? `${parent}/${rest}` : rest)
+              }
+            }
+            // Symlinks and other spellings, for the first refs only.
+            if (resolvePath) {
+              for (let k = 0; k < Math.min(count, MAX_RESOLVED_REFS); k++) {
+                tryRef(k, resolveRepoPath(cwdBase, refs[shell.live[k]!]!.ref))
+              }
+            }
+          } else {
+            for (let k = 0; k < count; k++) tryRef(k, resolveRepoPath(cwdBase, refs[shell.live[k]!]!.ref))
+          }
+          fromCwd = hits
+          shell.fromCwd.set(cwdBase, fromCwd)
+        }
+      }
+      for (let k = 0; k < count; k++) {
+        if (queueFull()) {
           truncated = true
           break
         }
-        const { ref, include } = refs[i]!
+        const { ref, include } = refs[shell ? shell.live[k]! : k]!
+        const useResolver = k < MAX_RESOLVED_REFS
+        const usable = (candidate: string | null): candidate is string => usableRef(candidate, include)
         let chosen: string | null = null
         let fallback: string | null = null
-        for (const base of shellBases) {
-          const candidate = resolveRepoPath(base, ref)
-          if (!candidate) continue
-          if (!include && /(?:^|\/)node_modules\//.test(candidate)) continue
-          if (fallback === null) fallback = candidate
-          chosen = pickExisting(candidate, true)
-          if (chosen) break
+        if (fromCwd) {
+          chosen = fromCwd.get(k) ?? null
+        } else if (cwdBase !== undefined) {
+          const candidate = resolveRepoPath(cwdBase, ref)
+          if (usable(candidate)) {
+            fallback = candidate
+            chosen = pickExisting(candidate, useResolver)
+          }
         }
-        // Without a tree to check against, a `source` target is still followed.
-        if (!chosen && include && !inRepository) chosen = fallback
+        if (!chosen) {
+          let fromScript = shell?.fromScript[k]
+          if (fromScript === undefined) {
+            fromScript = null
+            for (const base of scriptBases) {
+              const candidate = resolveRepoPath(base, ref)
+              if (!usable(candidate)) continue
+              fallback ??= candidate
+              const found = pickExisting(candidate, useResolver)
+              if (found) {
+                fromScript = found
+                break
+              }
+            }
+            if (shell) shell.fromScript[k] = fromScript
+          }
+          chosen = fromScript
+        }
+        if (!chosen) {
+          // Past the first refs, symlinks and other spellings aren't tried.
+          if (inRepository && resolvePath && !useResolver) truncated = true
+          // Without a tree to check against, a `source` target is still followed.
+          if (include && !inRepository) chosen = fallback
+        }
         if (chosen && chosen !== path) enqueue(chosen, cwd)
       }
     }
