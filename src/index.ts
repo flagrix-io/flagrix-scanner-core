@@ -10,6 +10,15 @@ export type {
   GitHubFinding,
   FindingEvidence,
   ExecutedConfigFloor,
+  ScanSourceKind,
+  ScanSource,
+  ScanReadMode,
+  FileTreeEntry,
+  FileTreeReadResult,
+  FileTreeReader,
+  FileTreeScanOptions,
+  FileTreeScanSummary,
+  FileTreeScanResult,
   GitHubScanResult,
   SkipReason,
   SkippedFile,
@@ -38,6 +47,28 @@ export type {
 } from "./types/index.js"
 
 export { RISK_THRESHOLDS, DEFAULT_DISCLAIMER } from "./types/index.js"
+
+// Source-agnostic file tree scanner
+export {
+  scanFileTree,
+  planTreeSelection,
+  hasFontScriptText,
+  extractGitConfigHooksPaths,
+  extractGitConfigCommandTargets,
+  extractGitConfigIncludes,
+  extractGitFileTarget,
+} from "./tree/file-tree-scanner.js"
+export type { PlannedTreeSelection } from "./tree/file-tree-scanner.js"
+export {
+  canonicalizePathSegment,
+  canonicalizeRelPath,
+  isGitDirSegment,
+  isGitConfigFilePath,
+  isGitCommonDirFilePath,
+  isGitFilePath,
+  isGitHookFilePath,
+  gitConfigRepoRoot,
+} from "./utils/git-paths.js"
 
 // GitHub scanners
 export { scanGitHubRepo } from "./github/repo-scanner.js"

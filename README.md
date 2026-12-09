@@ -115,7 +115,24 @@ The feed is matched locally: dependency names never leave the device. A hit is a
 
 Scans are pinned: the branch is resolved to a commit SHA up front and every file is read at that SHA, so a push mid-scan (or between scan and clone) can't invalidate the verdict silently — compare `commitSha` against the head you actually check out.
 
-Also exported: `scanGitHubUser` (profile authenticity scoring) and the shared risk-calculation utilities. See [src/index.ts](src/index.ts) for the full API.
+Also exported: `scanFileTree` (the scanner `scanGitHubRepo` runs on, for any file tree, offline by default), `scanGitHubUser` (profile authenticity scoring), and the shared risk-calculation utilities. See [src/index.ts](src/index.ts) for the full API.
+
+### Scanning arbitrary file trees (`scanFileTree`)
+
+`scanFileTree(entries, readFile, options)` is what `scanGitHubRepo` runs underneath: the same file budgets, capability closures, YARA rules, executed-config verdict floor and OSV matching, over any file tree (a local folder, an unpacked `.zip`/`.tar.gz`, or files in memory). It makes no GitHub calls and has no Node-only imports, and with the default `offline: true` it makes no network requests at all:
+
+```ts
+import { scanFileTree, type FileTreeEntry } from "@flagrix/scanner-core"
+
+const result = await scanFileTree(entries, readFile, {
+  signatures,
+  osvFeed, // optional
+  source: { kind: "local", label: "./my-project" },
+  readMode: "local",
+})
+```
+
+In a local folder or a hand-built archive it also reads `.git/hooks/*`, `.git/config`, `.git/config.worktree`, `.git/modules/**/config`, `.git/worktrees/*/config.worktree`, bare repo configs, `.git` gitfiles and in-tree `[include]`/`[includeIf]` targets as plain files; `git` is never run. `git clone` creates a fresh `.git/` and never copies the remote's hooks or config, and GitHub's Download ZIP has no `.git/` at all, so this is for zips passed around on Dropbox, Drive or email, and for folders someone already unpacked.
 
 The package also ships standalone `scoreLinkedInProfile` and `scanPdfBytes` / `scanPdfFromUrl` scanners. These aren't wired into the current Flagrix extension (which is GitHub-only) or backed by rules in flagrix-detection-rules — they're available for anyone building on the library, but should be treated as unmaintained until that changes.
 

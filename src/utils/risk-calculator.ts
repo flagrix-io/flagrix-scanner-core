@@ -1,5 +1,6 @@
 import type { GitHubFinding, RiskLevel } from "../types/index.js"
 import { RISK_THRESHOLDS } from "../types/index.js"
+import { isGitCommonDirFilePath, isGitConfigFilePath, isGitHookFilePath } from "./git-paths.js"
 
 export function getSeverityWeight(severity: GitHubFinding["severity"]): number {
   const weights: Record<GitHubFinding["severity"], number> = {
@@ -104,15 +105,20 @@ export function getRiskLevel(
  * `vite.config.ts`, `.eslintrc.cjs`), root npm 12 `.npm-extension.{mjs,cjs}`,
  * direnv `.envrc`, Claude Code / MCP tool configs (`.claude/settings*.json`,
  * `.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp_config.json`,
- * `.gemini/settings.json`, etc.), and committed git hooks, which a commit
- * executes. PolinRider-style loaders and agent-config attacks live in these
- * files.
+ * `.gemini/settings.json`, etc.), git hooks (`.githooks/`, `.husky/`, and
+ * local/archive `.git/hooks/`), and local/archive `.git/config`. PolinRider-
+ * style loaders and agent-config attacks live in these files.
  */
 const EXECUTED_CONFIG =
   /(?:^|\/)[\w.-]*\.config\.[cm]?[jt]s$|(?:^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|mocharc)\.[cm]?js$|^\.npm-extension\.[mc]js$|(?:^|\/)\.envrc$|(?:^|\/)\.claude\/settings(?:\.local)?\.json$|(?:^|\/)(?:\.mcp\.json|\.(?:cursor|amazonq|gemini|windsurf|roo|kiro|vscode)\/(?:mcp|mcp_config)\.json|\.gemini\/settings\.json)$|(?:^|\/)\.(?:githooks|husky)\/[\w-]+$/
 
 export function isExecutedConfig(path: string): boolean {
-  return EXECUTED_CONFIG.test(path)
+  return (
+    EXECUTED_CONFIG.test(path) ||
+    isGitConfigFilePath(path) ||
+    isGitCommonDirFilePath(path) ||
+    isGitHookFilePath(path)
+  )
 }
 
 /**

@@ -22,4 +22,4 @@ jobs:
       - run: npm run build
       - run: npm test
       - name: Verify dist resolves under pure Node ESM
-        run: node -e "import('./dist/index.js').then((m) => { if (!m.scanGitHubRepo) throw new Error('missing export') })"
+        run: node -e "import('./dist/index.js').then((m) => { if (!m.scanGitHubRepo || !m.scanFileTree) throw new Error('missing export') })"
