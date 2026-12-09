@@ -129,6 +129,7 @@ const GIT_HOOK_NAME = GIT_HOOK_NAME_CI
  * a manifest naming many folders cannot spend a caller's request budget.
  */
 export const MAX_HOOKS_PATH_FILES = 30
+const MAX_HOOK_ORIGIN_TARGETS = 50_000
 
 const ENVRC_FILE = /(?:^|\/)\.envrc$/
 const CLAUDE_SETTINGS_FILE = /(?:^|\/)\.claude\/settings(?:\.local)?\.json$/
@@ -1762,19 +1763,34 @@ export async function scanFileTree(
   // the skipped list when it is queued.
   const blobsByPath = new Map(partition.blobs.map((item) => [item.path, item]))
   const blobsByCanonicalPath = new Map<string, NormalizedTreeEntry>()
+  // Canonical file names of all blobs: a path whose canonical name isn't
+  // here can't match a blob under any spelling, so it skips the full lookup.
+  const canonicalBlobNames = new Set<string>()
   if (source.kind !== "github") {
     for (const item of partition.blobs) {
       blobsByCanonicalPath.set(canonicalizeRelPath(item.path), item)
+      canonicalBlobNames.add(lastCanonicalSegment(item.path))
     }
+  }
+  const canonicalBlob = (path: string): NormalizedTreeEntry | undefined => {
+    const name = lastCanonicalSegment(path)
+    if (name !== "" && !canonicalBlobNames.has(name)) return undefined
+    return blobsByCanonicalPath.get(canonicalizeRelPath(path))
   }
 
   // Symlinks the local/archive adapters report, resolved inside the tree.
   // Nothing on disk is followed.
   const symlinks = options.symlinks
   const canonicalSymlinks = new Map<string, string | null>()
+  // First folder of every symlink, as written and canonical: a path that
+  // starts elsewhere can't pass through a symlink.
+  const symlinkFirstSegments = new Set<string>()
   if (symlinks) {
     for (const [k, v] of symlinks) {
       canonicalSymlinks.set(canonicalizeRelPath(k), v)
+      const first = k.split("/").filter(Boolean)[0]
+      if (first !== undefined) symlinkFirstSegments.add(first)
+      symlinkFirstSegments.add(`\0${firstCanonicalSegment(k)}`)
     }
   }
 
@@ -1788,6 +1804,12 @@ export async function scanFileTree(
     }
     const findSymlinkStep = (path: string): { target: string | null; tail: string } | null => {
       const segs = path.split("/").filter(Boolean)
+      if (
+        segs.length === 0 ||
+        (!symlinkFirstSegments.has(segs[0]!) && !symlinkFirstSegments.has(`\0${firstCanonicalSegment(path)}`))
+      ) {
+        return null
+      }
       for (let prefixLen = segs.length; prefixLen >= 1; prefixLen--) {
         const prefix = segs.slice(0, prefixLen).join("/")
         const target =
@@ -1872,7 +1894,7 @@ export async function scanFileTree(
     const candidate = sym.resolved
     return (
       blobsByPath.get(candidate) ??
-      (source.kind !== "github" ? blobsByCanonicalPath.get(canonicalizeRelPath(candidate)) : undefined)
+      (source.kind !== "github" ? canonicalBlob(candidate) : undefined)
     )
   }
 
@@ -2013,12 +2035,44 @@ export async function scanFileTree(
     }
   }
 
+  // Hook targets resolved per activating repo, across the whole scan. A
+  // shared hooks folder used by a thousand nested repos would otherwise
+  // resolve every target a thousand times. Past this, further repos get the
+  // hook's targets the way a plain scan finds them, without their own root.
+  let hookOriginTargetBudget = MAX_HOOK_ORIGIN_TARGETS
+  // Hooks with repos left out by the budget. They also get the targets a
+  // plain scan finds, resolved from the tree root.
+  const hooksWithSkippedOrigins = new Set<string>()
+  const addTreeRootHookTargets = (hookPath: string, content: string) => {
+    const invocations: LocalScriptInvocation[] = []
+    const seen = new Set<string>()
+    for (const target of extractCommandTargets(content, hookPath, true)) {
+      const item = findBlob(target, hookPath)
+      const resolved = item ? item.path : target
+      if (!seen.has(resolved)) {
+        seen.add(resolved)
+        invocations.push({ target: resolved, workingDir: "" })
+      }
+      queueCommandTarget(target, hookPath)
+    }
+    if (!isPathTest(hookPath) && invocations.length > 0) {
+      mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
+    }
+  }
   const extractAndQueueHookTargetsForOrigin = (hookPath: string, originRoot: string) => {
     if (!shouldTrackHookOriginTargets) return
     const content = readContentByPath.get(hookPath)
+    if (hookOriginTargetBudget <= 0) {
+      if (!hooksWithSkippedOrigins.has(hookPath)) {
+        hooksWithSkippedOrigins.add(hookPath)
+        if (content !== undefined) addTreeRootHookTargets(hookPath, content)
+      }
+      return
+    }
     if (content === undefined) return
     const rawTargets = extractCommandTargets(content, hookPath, true, originRoot)
     if (rawTargets.length === 0) return
+    hookOriginTargetBudget -= rawTargets.length
     const invocations: LocalScriptInvocation[] = []
     const seenResolved = new Set<string>()
     for (const target of rawTargets) {
@@ -2468,17 +2522,23 @@ export async function scanFileTree(
         const origins = hooksPathRoots.get(file.path)
         const hasTrackedOrigins =
           shouldTrackHookOriginTargets && origins !== undefined && origins.size > 0
-        if (isGitHookFilePath(file.path) || !hasTrackedOrigins) {
+        let skippedOrigins = hooksWithSkippedOrigins.has(file.path)
+        if (hasTrackedOrigins) {
+          for (const originRoot of origins) {
+            if (hookOriginTargetBudget <= 0) {
+              skippedOrigins = true
+              hooksWithSkippedOrigins.add(file.path)
+              break
+            }
+            const targets = extractCommandTargets(content, file.path, true, originRoot)
+            hookOriginTargetBudget -= targets.length
+            for (const target of targets) addResolvedTarget(target, originRoot)
+          }
+        }
+        if (isGitHookFilePath(file.path) || !hasTrackedOrigins || skippedOrigins) {
           const defaultBase = isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : ""
           for (const target of extractCommandTargets(content, file.path, true)) {
             addResolvedTarget(target, defaultBase)
-          }
-        }
-        if (hasTrackedOrigins) {
-          for (const originRoot of origins) {
-            for (const target of extractCommandTargets(content, file.path, true, originRoot)) {
-              addResolvedTarget(target, originRoot)
-            }
           }
         }
       } else {
@@ -2650,7 +2710,7 @@ export async function scanFileTree(
                 if (sym.external) return target
                 const resolved =
                   blobsByPath.get(sym.resolved) ??
-                  blobsByCanonicalPath.get(canonicalizeRelPath(sym.resolved))
+                  canonicalBlob(sym.resolved)
                 return resolved ? resolved.path : target
               })
             }
@@ -2962,7 +3022,7 @@ export async function scanFileTree(
       const resolved =
         blobsByPath.get(sym.resolved) ??
         (source.kind !== "github"
-          ? blobsByCanonicalPath.get(canonicalizeRelPath(sym.resolved))
+          ? canonicalBlob(sym.resolved)
           : undefined)
       return resolved?.path
     }
@@ -2979,7 +3039,7 @@ export async function scanFileTree(
         if (list) list.push(path)
         else byName.set(name, [path])
       }
-      const tree: TreeNames = { names, byName, canonical }
+      const tree: TreeNames = { names, byName, canonical, resolverCalls: 0 }
       TREE_NAMES.set(blobExists, tree)
       // With a truncated tree every path counts as present, so no filter.
       if (!treeTruncated) TREE_NAMES.set(blobExistsForInstallHooks, tree)
@@ -3523,7 +3583,14 @@ interface TreeNames {
   /** Tree paths (files and symlinks) by file name. */
   byName: Map<string, string[]>
   canonical: boolean
+  /** Symlink and other-spelling lookups made so far in this scan. */
+  resolverCalls: number
 }
+
+// Symlink and other-spelling lookups one scan makes while following scripts.
+// Each walks the path's folders, so many working dirs times many refs adds
+// up. Past this, walks count as incomplete instead.
+const MAX_RESOLVER_CALLS_PER_SCAN = 20_000
 
 /**
  * A shell ref as "go up `up` folders, then `rest`", so it can be joined to
@@ -3555,6 +3622,21 @@ function parentFolder(dir: string, up: number): string | null {
     current = slash === -1 ? "" : current.slice(0, slash)
   }
   return current
+}
+
+/** First non-empty segment of `canonicalizeRelPath(path)`, without building all of it. */
+function firstCanonicalSegment(path: string): string {
+  for (const segment of path.replace(/\\/g, "/").split("/")) {
+    const canonical = canonicalizePathSegment(segment)
+    if (canonical) return canonical
+  }
+  return ""
+}
+
+/** Last segment of `canonicalizeRelPath(path)`, or "" when it would be dropped. */
+function lastCanonicalSegment(path: string): string {
+  const normalized = path.replace(/\\/g, "/")
+  return canonicalizePathSegment(normalized.slice(normalized.lastIndexOf("/") + 1))
 }
 
 function treeBaseName(path: string, canonical: boolean): string {
@@ -3637,37 +3719,60 @@ function shellLookupsFor(
 ): ShellLookups {
   parsed.shellLookups ??= new WeakMap()
   let shell = parsed.shellLookups.get(inRepository)
-  if (!shell) {
-    const tree = TREE_NAMES.get(inRepository)
-    const live: number[] = []
-    for (let i = 0; i < refs.length; i++) {
-      const name = treeBaseName(refs[i]!.ref, tree?.canonical ?? false)
-      if (!tree || name === "" || name === "." || name === ".." || tree.names.has(name)) live.push(i)
+  if (shell) return shell
+  const tree = TREE_NAMES.get(inRepository)
+  const live: number[] = []
+  const splits: Array<{ up: number; rest: string }> = []
+  for (let i = 0; i < refs.length; i++) {
+    if (!tree) {
+      live.push(i)
+      continue
     }
-    shell = { live, fromScript: new Array(live.length), fromCwd: new Map(), size: -1 }
-    if (tree) {
-      const index = new Map<string, Array<{ k: number; rest: string }>>()
-      const ups = new Set<number>()
-      for (let k = 0; k < live.length; k++) {
-        const split = splitShellRef(refs[live[k]!]!.ref)
-        if (!split) continue
-        const paths = tree.byName.get(treeBaseName(split.rest, tree.canonical)) ?? []
-        for (const treePath of paths) {
-          let dir: string
-          if (treePath === split.rest) dir = ""
-          else if (treePath.endsWith(`/${split.rest}`)) dir = treePath.slice(0, -split.rest.length - 1)
-          else continue
-          const key = `${split.up}\0${dir}`
-          const list = index.get(key)
-          if (list) list.push({ k, rest: split.rest })
-          else index.set(key, [{ k, rest: split.rest }])
-          ups.add(split.up)
+    // Split the ref the same way it is resolved, so a trailing backslash or
+    // `./a/..` doesn't change which file name is checked.
+    const split = splitShellRef(refs[i]!.ref)
+    if (!split || !tree.names.has(treeBaseName(split.rest, tree.canonical))) continue
+    live.push(i)
+    splits.push(split)
+  }
+  shell = { live, fromScript: new Array(live.length), fromCwd: new Map(), size: -1 }
+  if (tree) {
+    // For each tree path with a matching name, walk its suffixes: a suffix
+    // equal to a ref's `rest` means the ref names that path when joined to
+    // the folder before the suffix. This costs tree paths times depth, not
+    // refs times paths.
+    const byRest = new Map<string, Array<{ k: number; up: number }>>()
+    const restNames = new Set<string>()
+    splits.forEach((split, k) => {
+      const list = byRest.get(split.rest)
+      if (list) list.push({ k, up: split.up })
+      else byRest.set(split.rest, [{ k, up: split.up }])
+      restNames.add(treeBaseName(split.rest, tree.canonical))
+    })
+    const index = new Map<string, Array<{ k: number; rest: string }>>()
+    const ups = new Set<number>()
+    for (const name of restNames) {
+      for (const treePath of tree.byName.get(name) ?? []) {
+        const segments = treePath.split("/")
+        let suffix = ""
+        for (let j = segments.length - 1; j >= 0; j--) {
+          suffix = suffix ? `${segments[j]}/${suffix}` : segments[j]!
+          const matches = byRest.get(suffix)
+          if (!matches) continue
+          const dir = segments.slice(0, j).join("/")
+          for (const { k, up } of matches) {
+            const key = `${up}\0${dir}`
+            const list = index.get(key)
+            if (list) list.push({ k, rest: suffix })
+            else index.set(key, [{ k, rest: suffix }])
+            ups.add(up)
+          }
         }
       }
-      shell.byDir = { index, ups: [...ups] }
     }
-    parsed.shellLookups.set(inRepository, shell)
+    shell.byDir = { index, ups: [...ups] }
   }
+  parsed.shellLookups.set(inRepository, shell)
   return shell
 }
 
@@ -3709,11 +3814,26 @@ function localScriptClosureInvocations(
     return true
   }
   const exists = (path: string) => contents.has(path) || Boolean(inRepository?.(path))
+  const treeInfo = inRepository ? TREE_NAMES.get(inRepository) : undefined
+  // Once this scan's lookup budget is spent, lookups that would need it can
+  // miss, so every later walk counts as incomplete.
+  if (resolvePath && treeInfo && treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) truncated = true
+  const resolve = (candidate: string): string | undefined => {
+    if (!resolvePath) return undefined
+    if (treeInfo) {
+      if (treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) {
+        truncated = true
+        return undefined
+      }
+      treeInfo.resolverCalls++
+    }
+    return resolvePath(candidate)
+  }
   const pickExisting = (candidate: string | null, useResolver: boolean): string | null => {
     if (!candidate) return null
     if (exists(candidate)) return candidate
-    if (resolvePath && useResolver) {
-      const resolved = resolvePath(candidate)
+    if (useResolver) {
+      const resolved = resolve(candidate)
       if (resolved && exists(resolved)) return resolved
     }
     return null
@@ -3731,6 +3851,7 @@ function localScriptClosureInvocations(
   // The budget counts distinct files, so one script run from many working
   // dirs can't use it up. `MAX_CLOSURE_EXPANSIONS` bounds the (file, dir) pairs.
   const expandedPaths = new Set<string>()
+  const expandedOnce = new Set<string>()
   const maxExpandedPaths = MAX_INSTALL_HOOK_FILES * 4
   let expansions = 0
   while (head < pending.length) {
@@ -3745,11 +3866,18 @@ function localScriptClosureInvocations(
       }
       expandedPaths.add(path)
     }
+    const parsed = parseScriptRefs(path, content, parseCache)
+    // Only shell scripts resolve refs against the working dir. Any other
+    // file is expanded once, and what it imports is walked without one.
+    if (!parsed.isShell) {
+      if (expandedOnce.has(path)) continue
+      expandedOnce.add(path)
+    }
+    const childCwd = parsed.isShell ? cwd : undefined
     if (++expansions > MAX_CLOSURE_EXPANSIONS) {
       truncated = true
       break
     }
-    const parsed = parseScriptRefs(path, content, parseCache)
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
 
     let lookups: ImportLookups | undefined
@@ -3784,9 +3912,13 @@ function localScriptClosureInvocations(
         resolved = inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined
         const viaResolver = resolvePath !== undefined && i < MAX_RESOLVED_REFS
         if (resolved === undefined && viaResolver) {
-          resolved = candidates
-            .map((candidate) => resolvePath(candidate))
-            .find((candidate): candidate is string => candidate !== undefined && exists(candidate))
+          for (const candidate of candidates) {
+            const viaLookup = resolve(candidate)
+            if (viaLookup !== undefined && exists(viaLookup)) {
+              resolved = viaLookup
+              break
+            }
+          }
         }
         if (lookups) lookups.result[i] = resolved !== undefined ? 2 : viaResolver || !resolvePath ? 1 : 3
       }
@@ -3796,7 +3928,7 @@ function localScriptClosureInvocations(
       // When the caller can tell what's in the tree, an import of a file
       // that isn't there leads nowhere, so don't queue it.
       resolved ??= inRepository ? undefined : /\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`
-      if (resolved !== undefined) enqueue(resolved, cwd)
+      if (resolved !== undefined) enqueue(resolved, childCwd)
     }
     if (lookups && importsDone) {
       lookups.contents = contents
