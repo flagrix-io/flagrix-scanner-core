@@ -129,12 +129,13 @@ const GIT_HOOK_NAME = GIT_HOOK_NAME_CI
  * a manifest naming many folders cannot spend a caller's request budget.
  */
 export const MAX_HOOKS_PATH_FILES = 30
-// Weighted by folder depth, since each lookup walks the path's folders:
-// 50,000 targets from repos one folder down, fewer from deeper ones.
+// Weighted by folder depth, since each lookup walks the path's folders, but
+// capped so a few deep repos can't use it all: 100,000 targets from the tree
+// root, 50,000 from repos one folder down, 10,000 from repos 9 or more deep.
 const MAX_HOOK_ORIGIN_TARGETS = 100_000
 
 function hookOriginCost(originRoot: string): number {
-  return originRoot ? originRoot.split("/").length + 1 : 1
+  return originRoot ? Math.min(originRoot.split("/").length + 1, 10) : 1
 }
 
 const ENVRC_FILE = /(?:^|\/)\.envrc$/
@@ -3079,6 +3080,12 @@ export async function scanFileTree(
               symlinkFirstSegments.has(`\0${firstCanonicalSegment(path)}`))) ||
           (canonical &&
             (lastCanonicalSegment(path) === "" || canonicalBlobNames.has(lastCanonicalSegment(path)))),
+        anyLookups: symlinkFirstSegments.size > 0 || canonical,
+        firstFolderMayResolve: (segment) =>
+          symlinkFirstSegments.size > 0 &&
+          (symlinkFirstSegments.has(segment) || symlinkFirstSegments.has(`\0${canonicalizePathSegment(segment)}`)),
+        nameMayResolve: (path) =>
+          canonical && (lastCanonicalSegment(path) === "" || canonicalBlobNames.has(lastCanonicalSegment(path))),
       }
       TREE_NAMES.set(blobExists, tree)
       // With a truncated tree every path counts as present, so no filter.
@@ -3605,6 +3612,12 @@ interface ShellLookups {
    * uses it is incomplete.
    */
   fromCwd: Map<string, { hits: Map<number, string>; partial: boolean }>
+  /** `live` refs split for joining to a working dir, when a tree is known. */
+  splits?: Array<{ up: number; rest: string }>
+  /** Per live ref: its file name may match another spelling (1), and its own first folder may pass a symlink (2). */
+  lookupHints?: Uint8Array
+  /** Per working dir: the files the script's refs led to, and whether that was partial. */
+  expanded: Map<string, { children: string[]; partial: boolean }>
   /**
    * Live refs that name a tree path from some working dir, keyed by
    * `${up}\0${dir the ref must be joined to}`, with the `up` counts used.
@@ -3634,6 +3647,12 @@ interface TreeNames {
    * path. Lookups that can't are skipped and don't count toward the budget.
    */
   mayResolve: (path: string) => boolean
+  /** False when the tree has no symlinks and paths match exactly (GitHub). */
+  anyLookups: boolean
+  /** `mayResolve`, split: a path starting with this folder may pass a symlink. */
+  firstFolderMayResolve: (segment: string) => boolean
+  /** `mayResolve`, split: a path with this file name may match another spelling. */
+  nameMayResolve: (path: string) => boolean
 }
 
 // Symlink and other-spelling lookups one scan makes while following scripts.
@@ -3790,8 +3809,15 @@ function shellLookupsFor(
     live.push(i)
     splits.push(split)
   }
-  shell = { live, fromScript: new Array(live.length), fromCwd: new Map(), size: -1 }
+  shell = { live, fromScript: new Array(live.length), fromCwd: new Map(), expanded: new Map(), size: -1 }
   if (tree) {
+    shell.splits = splits
+    shell.lookupHints = new Uint8Array(splits.length)
+    splits.forEach((split, k) => {
+      const first = split.rest.slice(0, split.rest.includes("/") ? split.rest.indexOf("/") : undefined)
+      shell!.lookupHints![k] =
+        (tree.nameMayResolve(split.rest) ? 1 : 0) | (tree.firstFolderMayResolve(first) ? 2 : 0)
+    })
     // For each tree path with a matching name, walk its suffixes: a suffix
     // equal to a ref's `rest` means the ref names that path when joined to
     // the folder before the suffix. This costs tree paths times depth, not
@@ -3855,9 +3881,8 @@ function localScriptClosureInvocations(
   // Two queues. `first` holds each file the first time it is reached, with
   // that working dir; every file is expanded from there before anything
   // else, which already covers what a walk without working dirs finds.
-  // `extra` holds the same file reached from other working dirs. Only shell
-  // scripts resolve refs against the working dir, so only they are expanded
-  // again, within `MAX_EXTRA_EXPANSIONS`.
+  // `extra` holds the same file reached from other working dirs; those are
+  // expanded again within `MAX_EXTRA_EXPANSIONS`.
   type Item = { path: string; cwd?: string }
   const first: Item[] = []
   const extra: Item[] = []
@@ -3942,7 +3967,9 @@ function localScriptClosureInvocations(
       }
       expandedPaths.add(path)
     } else {
-      if (!parsed.isShell || !expandedPaths.has(path)) continue
+      // From a further working dir: shell scripts resolve their refs again,
+      // and other files pass the dir on to what they import.
+      if (!expandedPaths.has(path)) continue
       if (++extraExpansions > MAX_EXTRA_EXPANSIONS) {
         truncated = true
         continue
@@ -4025,9 +4052,22 @@ function localScriptClosureInvocations(
         if (shell.fromScript[k] === null) shell.fromScript[k] = undefined
       }
       shell.fromCwd.clear()
+      shell.expanded.clear()
       shell.contents = contents
       shell.size = contents.size
     }
+    // The same script from the same working dir leads to the same files, so
+    // a later walk (another manifest, depth or check) reuses the list.
+    const expandedKey = cwdBase === undefined ? "\u0001" : cwdBase
+    const previous = shell?.expanded.get(expandedKey)
+    if (previous) {
+      for (const child of previous.children) enqueue(child, cwd)
+      if (previous.partial) truncated = true
+      continue
+    }
+    const truncatedBefore: boolean = truncated
+    truncated = false
+    const children: string[] = []
     const count = shell ? shell.live.length : refs.length
     const usableRef = (candidate: string | null, include: boolean): candidate is string =>
       candidate !== null && (include || !/(?:^|\/)node_modules\//.test(candidate))
@@ -4052,12 +4092,32 @@ function localScriptClosureInvocations(
               tryRef(k, parent ? `${parent}/${rest}` : rest)
             }
           }
-          // Symlinks and other spellings, for the first refs only.
-          if (resolvePath) {
+          // Symlinks and other spellings, for the first refs only, when the
+          // tree has any.
+          if (resolvePath && treeInfo?.anyLookups !== false && shell.splits && shell.lookupHints) {
+            const cwdDepth = cwdBase.split("/").length
+            const cwdFirst = cwdBase.slice(0, cwdBase.includes("/") ? cwdBase.indexOf("/") : undefined)
+            const cwdFirstMay = treeInfo ? treeInfo.firstFolderMayResolve(cwdFirst) : true
             for (let k = 0; k < Math.min(count, MAX_RESOLVED_REFS); k++) {
               if (hits.has(k)) continue
-              const candidate = resolveRepoPath(cwdBase, refs[shell.live[k]!]!.ref)
-              if (candidate !== null && usableRef(candidate, refs[shell.live[k]!]!.include)) {
+              const { up, rest } = shell.splits[k]!
+              if (up > cwdDepth) continue
+              const hints = shell.lookupHints[k]!
+              // Skip refs whose candidate can't match anything here, without
+              // building it. The candidate starts with the working dir's first
+              // folder unless the ref climbs all the way out of it.
+              if (treeInfo && !(hints & 1) && !(up < cwdDepth ? cwdFirstMay : hints & 2)) continue
+              if (treeInfo && treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) {
+                // A lookup is needed and the budget is spent: this working
+                // dir's result is partial, and the rest would be refused too.
+                truncated = true
+                refused = true
+                break
+              }
+              const parent = parentFolder(cwdBase, up)
+              if (parent === null) continue
+              const candidate = parent ? `${parent}/${rest}` : rest
+              if (usableRef(candidate, refs[shell.live[k]!]!.include)) {
                 const resolved = resolve(candidate)
                 if (resolved && exists(resolved)) hits.set(k, resolved)
               }
@@ -4101,8 +4161,10 @@ function localScriptClosureInvocations(
               break
             }
           }
-          // A miss after a refused lookup isn't final, so it isn't cached.
-          if (shell && (fromScript !== null || !refused)) shell.fromScript[k] = fromScript
+          // After a refused lookup the result may not be the file a full
+          // lookup would pick (an earlier base may hold a closer match), so
+          // it isn't cached, hit or miss.
+          if (shell && !refused) shell.fromScript[k] = fromScript
         }
         chosen = fromScript
       }
@@ -4112,8 +4174,15 @@ function localScriptClosureInvocations(
         // Without a tree to check against, a `source` target is still followed.
         if (include && !inRepository) chosen = fallback
       }
-      if (chosen && chosen !== path) enqueue(chosen, cwd)
+      if (chosen && chosen !== path) {
+        children.push(chosen)
+        enqueue(chosen, cwd)
+      }
     }
+    // `truncated` here only covers this script's refs; the queue cap can
+    // also set it, which only makes the cached entry more conservative.
+    shell?.expanded.set(expandedKey, { children, partial: truncated })
+    truncated = truncatedBefore || truncated
   }
   return { paths: [...seenPaths], truncated }
 }
