@@ -2963,7 +2963,7 @@ export async function scanFileTree(
           resolveBlobPathSilently,
           projectRoots,
           scriptParseCache
-        )) {
+        ).paths) {
           if (scannedContent.has(path) || queued.has(path)) continue
           if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
           const item = blobsByPath.get(path)
@@ -3444,6 +3444,21 @@ interface ParsedScriptRefs {
   isShell: boolean
   shellIncludes: string[]
   rawCommands: string[]
+  /** See `ImportLookups`, one per tree lookup function. */
+  importLookups?: WeakMap<(path: string) => boolean, ImportLookups>
+}
+
+/**
+ * Which imports of a script (by index) resolve to no file in the tree:
+ * 1 = none, 2 = found. The tree doesn't change during a scan, so later walks
+ * skip the lookups for imports that already led nowhere. Read files can
+ * still be added between walks, so `contents` and `size` record the read
+ * files those imports were last checked against.
+ */
+interface ImportLookups {
+  result: Uint8Array
+  contents?: ReadonlyMap<string, string>
+  size: number
 }
 
 function parseScriptRefs(
@@ -3487,6 +3502,19 @@ function entryInvocations(
   return out
 }
 
+// How many queued script references one closure walk keeps. Only files with
+// content count toward the expansion limit, so references to files that
+// aren't there can't push the real one out; this cap keeps a script with tens
+// of thousands of imports from making the walk itself slow.
+const MAX_CLOSURE_PENDING = 1_024
+const MAX_RESOLVED_IMPORTS = 1_024
+
+interface ClosureResult {
+  paths: string[]
+  /** The walk stopped at a limit while references were still queued. */
+  truncated: boolean
+}
+
 function localScriptClosureInvocations(
   seeds: readonly LocalScriptInvocation[],
   contents: ReadonlyMap<string, string>,
@@ -3494,13 +3522,23 @@ function localScriptClosureInvocations(
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
   parseCache?: Map<string, ParsedScriptRefs>
-): string[] {
+): ClosureResult {
   const rootIndex = toProjectRootIndex(projectRoots)
   const seenPaths = new Set<string>()
   const seenStates = new Set<string>()
   const pending: Array<{ path: string; cwd?: string }> = []
+  let head = 0
+  let truncated = false
+  const enqueue = (path: string, cwd: string | undefined): boolean => {
+    if (pending.length - head >= MAX_CLOSURE_PENDING) {
+      truncated = true
+      return false
+    }
+    if (!seenStates.has(`${cwd ?? ""}\0${path}`)) pending.push({ path, cwd })
+    return true
+  }
   for (const seed of seeds) {
-    pending.push({ path: seed.target, cwd: seed.workingDir })
+    if (!enqueue(seed.target, seed.workingDir)) break
   }
   const pickExisting = (candidate: string | null): string | null => {
     if (!candidate) return null
@@ -3513,8 +3551,8 @@ function localScriptClosureInvocations(
   }
   let expandedStates = 0
   const maxExpandedStates = MAX_INSTALL_HOOK_FILES * 4
-  while (pending.length > 0 && expandedStates < maxExpandedStates) {
-    const { path, cwd } = pending.shift()!
+  expand: while (head < pending.length && expandedStates < maxExpandedStates) {
+    const { path, cwd } = pending[head++]!
     const stateKey = `${cwd ?? ""}\0${path}`
     if (seenStates.has(stateKey)) continue
     seenStates.add(stateKey)
@@ -3524,22 +3562,47 @@ function localScriptClosureInvocations(
     expandedStates++
     const parsed = parseScriptRefs(path, content, parseCache)
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
-    for (const specifier of parsed.imports) {
-      const base = resolveRepoPath(dir, specifier)
+    let lookups: ImportLookups | undefined
+    if (inRepository && parseCache) {
+      parsed.importLookups ??= new WeakMap()
+      lookups = parsed.importLookups.get(inRepository)
+      if (!lookups) {
+        lookups = { result: new Uint8Array(parsed.imports.length), size: -1 }
+        parsed.importLookups.set(inRepository, lookups)
+      }
+    }
+    const readUnchanged = lookups?.contents === contents && lookups.size === contents.size
+    for (let i = 0; i < parsed.imports.length; i++) {
+      if (readUnchanged && lookups!.result[i] === 1) continue
+      const base = resolveRepoPath(dir, parsed.imports[i]!)
       if (!base) continue
       const candidates = IMPORT_EXTENSIONS.map((ext) => base + ext)
-      const resolved =
-        candidates.find((candidate) => contents.has(candidate)) ??
-        (inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined) ??
-        (resolvePath
-          ? candidates
-              .map((candidate) => resolvePath(candidate))
-              .find((candidate): candidate is string =>
-                candidate !== undefined && (contents.has(candidate) || Boolean(inRepository?.(candidate)))
-              )
-          : undefined) ??
-        (/\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`)
-      pending.push({ path: resolved, cwd })
+      let resolved = candidates.find((candidate) => contents.has(candidate))
+      if (resolved !== undefined) {
+        if (lookups) lookups.result[i] = 2
+      } else if (lookups?.result[i] !== 1) {
+        resolved = inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined
+        // Following symlinks and other spellings costs more than an exact
+        // lookup, so only the first imports of a script get it.
+        const viaResolver = resolvePath !== undefined && i < MAX_RESOLVED_IMPORTS
+        if (resolved === undefined && viaResolver) {
+          resolved = candidates
+            .map((candidate) => resolvePath(candidate))
+            .find((candidate): candidate is string =>
+              candidate !== undefined && (contents.has(candidate) || Boolean(inRepository?.(candidate)))
+            )
+        }
+        if (lookups) lookups.result[i] = resolved === undefined ? 1 : 2
+      }
+      // When the caller can tell what's in the tree, an import of a file
+      // that isn't there leads nowhere, so don't queue it.
+      resolved ??= inRepository ? undefined : /\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`
+      if (resolved === undefined) continue
+      if (!enqueue(resolved, cwd)) break expand
+    }
+    if (lookups) {
+      lookups.contents = contents
+      lookups.size = contents.size
     }
     if (parsed.isShell) {
       const shellBases: string[] = []
@@ -3568,8 +3631,8 @@ function localScriptClosureInvocations(
             break
           }
         }
-        chosen ??= fallback
-        if (chosen) pending.push({ path: chosen, cwd })
+        if (!inRepository) chosen ??= fallback
+        if (chosen && !enqueue(chosen, cwd)) break expand
       }
       for (const rawTarget of parsed.rawCommands) {
         for (const base of shellBases) {
@@ -3577,14 +3640,23 @@ function localScriptClosureInvocations(
           if (!candidate || /(?:^|\/)node_modules\//.test(candidate)) continue
           const chosen = pickExisting(candidate)
           if (chosen) {
-            if (chosen !== path) pending.push({ path: chosen, cwd })
+            if (chosen !== path && !enqueue(chosen, cwd)) break expand
             break
           }
         }
       }
     }
   }
-  return [...seenPaths]
+  if (!truncated) {
+    for (let i = head; i < pending.length; i++) {
+      const next = pending[i]!
+      if (!seenStates.has(`${next.cwd ?? ""}\0${next.path}`)) {
+        truncated = true
+        break
+      }
+    }
+  }
+  return { paths: [...seenPaths], truncated }
 }
 
 /**
@@ -3614,7 +3686,7 @@ export function localScriptClosure(
     resolvePath,
     projectRoots,
     parseCache
-  )
+  ).paths
 }
 
 /** Hook targets plus every local module they import, as far as has been read. */
@@ -3626,6 +3698,17 @@ export function installHookClosure(
   projectRoots?: ProjectRootIndex | readonly string[],
   parseCache?: Map<string, ParsedScriptRefs>
 ): string[] {
+  return installHookClosureResult(hooks, contents, inRepository, resolvePath, projectRoots, parseCache).paths
+}
+
+function installHookClosureResult(
+  hooks: readonly InstallHook[],
+  contents: ReadonlyMap<string, string>,
+  inRepository?: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
+): ClosureResult {
   const invocations: LocalScriptInvocation[] = []
   for (const hook of hooks) {
     const cwd = hook.manifest.includes("/")
@@ -3755,7 +3838,7 @@ export function applyInstallHookCapabilities(
           )
         : allManifestHooks
     const manifestHooks = dropperHooks.length > 0 ? dropperHooks : allManifestHooks
-    const files = installHookClosure(
+    const closure = installHookClosureResult(
       manifestHooks,
       contents,
       inRepository,
@@ -3763,6 +3846,7 @@ export function applyInstallHookCapabilities(
       projectRoots,
       parseCache
     )
+    const files = closure.paths
     const targets = manifestHooks.flatMap((hook) => hook.targets)
     const missing = targets.filter((path) => !inRepository(path))
     const unread = files.filter((path) => !missing.includes(path) && inRepository(path) && !contents.has(path))
@@ -3780,6 +3864,8 @@ export function applyInstallHookCapabilities(
       finding.description += ` The script it runs ${capabilities.join(", ")}.`
       continue
     }
+    // Only call it local setup when every script the hook reaches was read.
+    if (closure.truncated) continue
     finding.severity = "info"
     finding.confidence = "high"
     finding.cloneBlocking = false
@@ -3815,7 +3901,7 @@ export function evaluateGitHookCapabilities(
       resolvePath,
       projectRoots,
       parseCache
-    )
+    ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = installHookCapabilities(
@@ -3863,7 +3949,7 @@ export function evaluateGitConfigCapabilities(
       resolvePath,
       projectRoots,
       parseCache
-    )
+    ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = installHookCapabilities(
@@ -3978,7 +4064,7 @@ export function evaluateMcpAndAgentCombos(
       resolvePath,
       projectRoots,
       parseCache
-    )
+    ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = mcpScriptCapabilities(
