@@ -3,6 +3,7 @@ import {
   calculateRawRiskScore,
   calculateRiskScore,
   calculateSignalContributions,
+  getExecutedConfigFloor,
   getRiskLevel,
   getSeverityWeight,
 } from "../src/utils/risk-calculator"
@@ -213,5 +214,28 @@ describe("the verdict floor for configs a tool executes", () => {
     const hooksPathHook = inFile(padding, "tools/hooks/pre-commit")
     expect(getRiskLevel(0.15, [hooksPathHook])).toBe("low")
     expect(getRiskLevel(0.15, [hooksPathHook], (path) => path.startsWith("tools/hooks/"))).toBe("medium")
+  })
+
+  it("covers root npm 12 extensions, direnv .envrc, and AI-agent / MCP configs", () => {
+    for (const file of [
+      ".npm-extension.mjs",
+      ".envrc",
+      ".claude/settings.json",
+      ".mcp.json",
+      ".cursor/mcp.json",
+      ".windsurf/mcp_config.json",
+      ".gemini/settings.json",
+    ]) {
+      expect(getRiskLevel(0.15, [inFile(padding, file)]), `expected medium floor for ${file}`).toBe("medium")
+      expect(getExecutedConfigFloor(0.15, "medium", [inFile(padding, file)])).toEqual({ files: [file] })
+    }
+    // Nested .npm-extension files are ignored by npm 12.
+    expect(getRiskLevel(0.15, [inFile(padding, "packages/app/.npm-extension.cjs")])).toBe("low")
+    // Permission policy entries do not execute code and do not raise the floor.
+    expect(
+      getRiskLevel(0.15, [inFile(finding("high", "medium", "CLAUDE_SETTINGS_BROAD_BASH_ALLOW"), ".claude/settings.json")])
+    ).toBe("low")
+    expect(getExecutedConfigFloor(0.4, "medium", [inFile(padding, ".envrc")])).toBeNull()
+    expect(getExecutedConfigFloor(0.15, "low", [inFile(padding, "src/app.js")])).toBeNull()
   })
 })

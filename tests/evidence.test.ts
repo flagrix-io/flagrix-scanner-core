@@ -48,4 +48,11 @@ describe("collectEvidence", () => {
   it("returns empty for patterns that only match across lines", () => {
     expect(collectEvidence("a\nb", /a[\s\S]b/g)).toEqual([])
   })
+
+  it("scopes matches to the given character range while keeping 1-based line numbers", () => {
+    const start = content.indexOf("const d")
+    const end = content.length
+    const ev = collectEvidence(content, /document\.cookie/g, 3, { start, end })
+    expect(ev).toEqual([{ line: 4, code: "const d = document.cookie // again" }])
+  })
 })

@@ -127,6 +127,11 @@ export interface SkippedFile {
   reason: SkipReason
 }
 
+export interface ExecutedConfigFloor {
+  /** Executed-config paths whose strong findings raised a low score to medium. */
+  files: string[]
+}
+
 export interface GitHubScanResult extends RiskAssessment {
   repo: GitHubRepoInfo
   /**
@@ -142,6 +147,13 @@ export interface GitHubScanResult extends RiskAssessment {
    * consumers can use it to label the score as "capped".
    */
   rawRiskScore: number
+  /**
+   * Present when the verdict was raised from low to medium by a strong finding
+   * in a file a tool executes as code (build/lint configs, committed git hooks,
+   * root npm 12 `.npm-extension.{mjs,cjs}` / `.npmrc` `extension-file` targets,
+   * `.envrc`, `.claude/settings*.json`, and MCP configs).
+   */
+  executedConfigFloor?: ExecutedConfigFloor
   scanSummary: {
     filesScanned: number
     patternsMatched: number

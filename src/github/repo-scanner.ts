@@ -38,6 +38,7 @@ import {
   calculateRawRiskScore,
   calculateRiskScore,
   calculateSignalContributions,
+  getExecutedConfigFloor,
   getRiskLevel,
   isExecutedConfig,
 } from "../utils/risk-calculator.js"
@@ -125,11 +126,21 @@ const GIT_HOOK_FILE = new RegExp(`(?:^|/)\\.(?:githooks|husky)/(?:${GIT_HOOK_NAM
  */
 const MAX_HOOKS_PATH_FILES = 30
 
+const ENVRC_FILE = /(?:^|\/)\.envrc$/
+const CLAUDE_SETTINGS_FILE = /(?:^|\/)\.claude\/settings(?:\.local)?\.json$/
+const MCP_CONFIG_FILE =
+  /(?:^|\/)(?:\.mcp\.json|\.(?:cursor|amazonq|gemini|windsurf|roo|kiro|vscode)\/(?:mcp|mcp_config)\.json|\.gemini\/settings\.json)$/
+// npm 12 only loads `.npm-extension.{mjs,cjs}` at the project root (nested copies
+// in workspaces or dependencies are ignored unless referenced via `.npmrc` `extension-file`).
+const NPM_EXTENSION_FILE = /^\.npm-extension\.[mc]js$/
+
 const CONFIG_FILE_PATTERNS: RegExp[] = [
   /(?:^|\/)\.vscode\/(?:tasks|settings|launch|mcp)\.json$/,
-  /(?:^|\/)\.claude\/settings(?:\.local)?\.json$/,
-  /(?:^|\/)\.(?:cursor|amazonq|gemini|windsurf|roo|kiro)\/(?:mcp|settings)\.json$/,
+  CLAUDE_SETTINGS_FILE,
+  /(?:^|\/)\.(?:cursor|amazonq|gemini|windsurf|roo|kiro)\/(?:mcp|mcp_config|settings)\.json$/,
   /(?:^|\/)\.mcp\.json$/,
+  // direnv executes .envrc on directory entry once allowed.
+  ENVRC_FILE,
   // devcontainer: initializeCommand runs on the host, and
   // onCreate/postCreateCommand the moment an editor opens the folder.
   /(?:^|\/)\.devcontainer\.json$/,
@@ -143,13 +154,12 @@ const CONFIG_FILE_PATTERNS: RegExp[] = [
   GIT_HOOK_FILE,
   /^\.github\/workflows\/[^/]+\.ya?ml$/,
   /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i,
-  /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI)\.md$/,
+  /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$/,
   /(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$/,
-  /(?:^|\/)\.cursor\/rules\/.*\.mdc?$/,
+  /(?:^|\/)\.(?:cursor|windsurf)\/rules\/.*\.mdc?$/,
   // Prompts, slash commands, subagents and skills: markdown a coding agent
   // executes on request, with the same reach as a hook.
   /(?:^|\/)\.claude\/(?:commands|agents)\/.*\.md$/,
-  /(?:^|\/)\.claude\/skills\/[^/]+\/SKILL\.md$/,
   /^\.github\/copilot-instructions\.md$/,
   /^\.github\/(?:instructions|prompts)\/[^/]+\.md$/,
 ]
@@ -160,14 +170,18 @@ const CONFIG_FILE_PATTERNS: RegExp[] = [
  * the generic suffix (every `.sh` / `.yml` rule still applies) behind a
  * type-specific one, which is how a rule targets just that file type:
  * `.dockerfile.sh` for container builds, `.compose.yml` for compose files,
- * `.githook.sh` for git hooks (whose content is a shell script, or a script
- * whose shebang names another interpreter).
+ * `.githook.sh` for git hooks, `.envrc.sh` for direnv files,
+ * `.claude-settings.json` for `.claude/settings*.json`, and
+ * `.agent-instructions.md` for coding-agent instruction/rule files.
  * Name lists cannot do this job — `Dockerfile.prod` and `prod.Dockerfile`
  * are the same file type under a different basename, and a hook's name says
  * when it runs, not that it is one.
  */
 function configRuleScope(path: string, gitHook = GIT_HOOK_FILE.test(path)): string {
   if (gitHook) return `${path}.githook.sh`
+  if (ENVRC_FILE.test(path)) return `${path}.envrc.sh`
+  if (CLAUDE_SETTINGS_FILE.test(path)) return `${path}.claude-settings.json`
+  if (INSTRUCTION_CONFIG.test(path)) return `${path}.agent-instructions.md`
   if (CONTAINER_BUILD_FILE.test(path)) return `${path}.dockerfile.sh`
   if (COMPOSE_FILE.test(path)) return `${path}.compose.yml`
   return path
@@ -178,7 +192,8 @@ function configRuleScope(path: string, gitHook = GIT_HOOK_FILE.test(path)): stri
  * claim the config budget only after the configs that a tool executes —
  * a monorepo's nested READMEs must not push out a devcontainer or hook file.
  */
-const INSTRUCTION_CONFIG = /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI)\.md$|(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$|(?:^|\/)\.cursor\/rules\/|(?:^|\/)\.claude\/(?:commands|agents|skills)\/|^\.github\/(?:copilot-instructions\.md$|(?:instructions|prompts)\/)/
+const INSTRUCTION_CONFIG =
+  /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$|(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$|(?:^|\/)\.(?:cursor|windsurf)\/rules\/|(?:^|\/)\.claude\/(?:commands|agents|skills)\/|^\.github\/(?:copilot-instructions\.md$|(?:instructions|prompts)\/)/
 const README_CONFIG = /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i
 
 /**
@@ -320,20 +335,46 @@ function runsOffHost(path: string): boolean {
 }
 const RUNTIME_INVOCATION =
   /\b(?:node|nodejs|bun|deno\s+run|tsx|ts-node)((?:\s+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)\s+\\?["']?([^\s"'`&|;<>()]+)/g
-// `node -e <code>` / `-p` take inline code, not a file.
-const INLINE_CODE_FLAG = /(?:^|\s)(?:-[ep]|--eval|--print)(?:\s|=|$)/
+const SCRIPT_INTERPRETER_INVOCATION =
+  /\b(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:\s+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)\s+\\?["']?([^\s"'`&|;<>()]+)/g
+// `node -e <code>` / `-p` / `sh -c` / `python -c` take inline code, not a file.
+const INLINE_CODE_FLAG = /(?:^|\s)(?:-[cepm]|--eval|--print|--command)(?:\s|=|$)/
 const RUNTIME_ARGS_FORM =
-  /"command"\s*:\s*"(?:node|nodejs|bun|deno|tsx|ts-node)"\s*,\s*"args"\s*:\s*\[\s*"([^"]+)"/g
+  /"command"\s*:\s*"(node|nodejs|bun|deno|tsx|ts-node|(?:ba|z|da)?sh|python3?|ruby|perl)"\s*,\s*"args"\s*:\s*\[([^\]]{1,500})\]/g
+const DIRECT_LOCAL_SCRIPT_CMD =
+  /"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)[^\s"'`&|;<>()]+)"/g
+const SHELL_RELATIVE_SCRIPT =
+  /(?:^|[\n;&|]\s*)(?:(?:source|\.)\s+)?\\?["']?(\.\/[^\s"'`&|;<>()]+)["']?/g
 // Variables that name the folder a config runs from (VS Code, Claude Code).
 const PROJECT_DIR_VARIABLE =
   /\\?["']?\$\{?(?:CLAUDE_PROJECT_DIR|workspaceFolder|workspaceRoot|localWorkspaceFolder|containerWorkspaceFolder)\}?\\?["']?(?=\/)/g
 // Configs inside these dot-dirs run from the folder that holds the dot-dir.
 const DOT_DIR_CONFIG = /^(?:(.*)\/)?\.(?:vscode|claude|cursor|amazonq|gemini|windsurf|roo|kiro|github|devcontainer)\//
 
+function stripShellCommentLines(content: string): string {
+  return content
+    .split("\n")
+    .map((line) => (/^\s*#/.test(line) ? "" : line))
+    .join("\n")
+}
+
+function firstScriptArg(rawArgs: string, runtime: string): string | null {
+  const args = [...rawArgs.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]!)
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (/^(?:-[cepm]|--eval|--print|--command)$/.test(arg)) return null
+    if (arg.startsWith("-")) continue
+    if (runtime === "deno" && arg === "run") continue
+    return arg
+  }
+  return null
+}
+
 /**
- * Repo paths that a config file runs with node/bun/deno/tsx. Git runs hooks
- * from the top of the work tree, so a hook's paths resolve from the repo root
- * (`fromRoot`) rather than from the folder that holds it.
+ * Repo paths that a config file or hook runs with node/bun/deno/tsx, a shell/
+ * script interpreter, or a direct `./...` local-script invocation. Git runs
+ * hooks from the top of the work tree, so a hook's paths resolve from the repo
+ * root (`fromRoot`) rather than from the folder that holds it.
  */
 export function extractCommandTargets(
   content: string,
@@ -346,18 +387,127 @@ export function extractCommandTargets(
     : dotDir
       ? (dotDir[1] ?? "")
       : configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
-  const text = content.replace(PROJECT_DIR_VARIABLE, ".")
+  const isShellLike = fromRoot || ENVRC_FILE.test(configPath) || /\.sh$/i.test(configPath)
+  const cleaned = isShellLike ? stripShellCommentLines(content) : content
+  const text = cleaned.replace(PROJECT_DIR_VARIABLE, ".")
   const targets = new Set<string>()
+  const addTarget = (raw: string) => {
+    const path = resolveRepoPath(base, raw)
+    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+  }
   for (const match of text.matchAll(RUNTIME_INVOCATION)) {
     if (INLINE_CODE_FLAG.test(match[1]!)) continue
-    const path = resolveRepoPath(base, match[2]!)
-    if (path) targets.add(path)
+    addTarget(match[2]!)
+  }
+  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
+    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+    addTarget(match[2]!)
   }
   for (const match of text.matchAll(RUNTIME_ARGS_FORM)) {
-    const path = resolveRepoPath(base, match[1]!)
-    if (path) targets.add(path)
+    const arg = firstScriptArg(match[2]!, match[1]!)
+    if (arg) addTarget(arg)
+  }
+  for (const match of text.matchAll(DIRECT_LOCAL_SCRIPT_CMD)) {
+    addTarget(match[1]!)
+  }
+  if (isShellLike) {
+    for (const match of text.matchAll(SHELL_RELATIVE_SCRIPT)) {
+      addTarget(match[1]!)
+    }
   }
   return [...targets]
+}
+
+/**
+ * Extract project-local `.mjs`/`.cjs` targets named by npm 12's `.npmrc`
+ * `extension-file` setting, resolved relative to the `.npmrc` directory.
+ */
+export function extractNpmExtensionFiles(content: string, npmrcPath: string): string[] {
+  const base = npmrcPath.includes("/") ? npmrcPath.slice(0, npmrcPath.lastIndexOf("/")) : ""
+  const targets = new Set<string>()
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue
+    const match = line.match(/^extension-file\s*=\s*(.+)$/i)
+    if (!match) continue
+    const value = match[1]!.trim().replace(/^["']|["']$/g, "")
+    const resolved = resolveRepoPath(base, value)
+    if (resolved && /\.[mc]js$/i.test(resolved)) targets.add(resolved)
+  }
+  return [...targets]
+}
+
+export interface AllowScriptsPolicy {
+  file: string
+  allowAll: boolean
+  dangerouslyAllowAll: boolean
+  packages: string[]
+}
+
+/**
+ * Extract npm 12 `allowScripts` approvals from `package.json`.
+ * Explicit denials (`false` or `!pkg`) are excluded.
+ */
+export function extractPackageAllowScripts(content: string, file: string): AllowScriptsPolicy | null {
+  try {
+    const pkg = JSON.parse(content) as { allowScripts?: unknown }
+    const raw = pkg.allowScripts
+    if (raw === undefined || raw === null) return null
+    if (raw === true) return { file, allowAll: true, dangerouslyAllowAll: false, packages: [] }
+    const packages = new Set<string>()
+    let allowAll = false
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (typeof entry !== "string") continue
+        const name = entry.trim()
+        if (!name || name.startsWith("!")) continue
+        if (name === "*") allowAll = true
+        else packages.add(name)
+      }
+    } else if (typeof raw === "object") {
+      for (const [name, enabled] of Object.entries(raw as Record<string, unknown>)) {
+        if (enabled === true || (typeof enabled === "string" && !/^(?:false|deny|off)$/i.test(enabled.trim()))) {
+          if (name === "*") allowAll = true
+          else packages.add(name)
+        }
+      }
+    }
+    if (!allowAll && packages.size === 0) return null
+    return { file, allowAll, dangerouslyAllowAll: false, packages: [...packages] }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Extract npm 12 `allow-scripts` / `dangerously-allow-all-scripts` settings
+ * from `.npmrc`.
+ */
+export function extractNpmrcAllowScripts(content: string, file: string): AllowScriptsPolicy | null {
+  const packages = new Set<string>()
+  let allowAll = false
+  let dangerouslyAllowAll = false
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue
+    const dangerous = line.match(/^dangerously-allow-all-scripts\s*=\s*(.+)$/i)
+    if (dangerous && /^true$/i.test(dangerous[1]!.trim())) {
+      dangerouslyAllowAll = true
+      allowAll = true
+      continue
+    }
+    const allow = line.match(/^allow-scripts\s*=\s*(.+)$/i)
+    if (!allow) continue
+    const val = allow[1]!.trim().replace(/^["']|["']$/g, "")
+    for (const part of val.split(",")) {
+      const name = part.trim()
+      if (!name || name.startsWith("!")) continue
+      if (name === "*") allowAll = true
+      else packages.add(name)
+    }
+  }
+  if (!allowAll && !dangerouslyAllowAll && packages.size === 0) return null
+  return { file, allowAll, dangerouslyAllowAll, packages: [...packages] }
 }
 
 function resolveRepoPath(base: string, raw: string): string | null {
@@ -464,7 +614,7 @@ const MAX_FILES_TO_SCAN = 200
  * matter most.
  */
 const RUNS_ON_INSTALL_OR_BUILD =
-  /^(?:scripts?|bin|tools?)\/|(?:^|\/)(?:pre|post)?install\.(?:[cm]?js|ts)$|(?:^|\/)setup\.(?:[cm]?js|ts|py)$|(?:^|\/)[\w.-]*\.config\.(?:[cm]?js|ts)$|^\.(?:husky|github|vscode|claude|cursor|devcontainer)\//
+  /^(?:scripts?|bin|tools?)\/|(?:^|\/)(?:pre|post)?install\.(?:[cm]?js|ts)$|(?:^|\/)setup\.(?:[cm]?js|ts|py)$|(?:^|\/)[\w.-]*\.config\.(?:[cm]?js|ts)$|^\.npm-extension\.[mc]js$|(?:^|\/)\.npmrc$|^\.(?:husky|github|vscode|claude|cursor|devcontainer)\//
 const GENERATED_OR_VENDORED =
   /(?:^|\/)(?:dist|build|out|vendor|third_party|node_modules|coverage)\/|\.min\.[cm]?js$|\.bundle\.[cm]?js$|(?:^|\/)[\w.-]*\.generated\.[cm]?[jt]sx?$/
 const SUPPORTING_SOURCE = /(?:^|\/)(?:__mocks__|mocks?|examples?|samples?|demos?)\//i
@@ -823,9 +973,16 @@ export async function scanGitHubRepo(
     // Hook files a package.json's core.hooksPath setting switched on, outside
     // the folders GIT_HOOK_FILE already covers. They are read as hooks.
     const hooksPathFiles = new Set<string>()
+    const npmExtensionFiles = new Set<string>()
     const isGitHook = (path: string) => GIT_HOOK_FILE.test(path) || hooksPathFiles.has(path)
     const isConfig = (path: string) => isConfigFile(path) || hooksPathFiles.has(path)
     const installHooks: InstallHook[] = []
+    const gitHookEntries: LocalScriptEntry[] = []
+    const gitHookScriptRefs: Array<{ sourceFile: string; scriptNames: string[] }> = []
+    const rootPackageScripts = new Map<string, string>()
+    const mcpLocalScriptEntries: LocalScriptEntry[] = []
+    const allowScriptsPolicies: AllowScriptsPolicy[] = []
+    const suspiciousSpecDeps = new Set<string>()
     const installHookFiles = new Set<string>()
     const unskip = (path: string) => {
       for (const listed of skippedByReason.values()) {
@@ -974,7 +1131,21 @@ export async function scanGitHubRepo(
         (isConfig(file.path) && !runsOffHost(file.path)) ||
         file.path.endsWith("package.json")
       ) {
-        for (const target of extractCommandTargets(content, file.path, isGitHook(file.path))) {
+        const targets = extractCommandTargets(content, file.path, isGitHook(file.path))
+        if (!isTestFile(file.path)) {
+          if (isGitHook(file.path)) {
+            if (targets.length > 0) gitHookEntries.push({ sourceFile: file.path, targets })
+            const scriptNames = extractPackageScriptRefs(content)
+            if (scriptNames.length > 0) gitHookScriptRefs.push({ sourceFile: file.path, scriptNames })
+          } else if (
+            targets.length > 0 &&
+            MCP_CONFIG_FILE.test(file.path) &&
+            /"(?:mcpServers|servers)"\s*:/.test(content)
+          ) {
+            mcpLocalScriptEntries.push({ sourceFile: file.path, targets })
+          }
+        }
+        for (const target of targets) {
           if (commandTargets.size >= MAX_COMMAND_TARGETS) break
           const item = blobsByPath.get(target)
           if (!item || queued.has(target)) continue
@@ -986,9 +1157,36 @@ export async function scanGitHubRepo(
         }
       }
 
+      if (file.path.endsWith(".npmrc") && !isTestFile(file.path)) {
+        const npmrcPolicy = extractNpmrcAllowScripts(content, file.path)
+        if (npmrcPolicy) allowScriptsPolicies.push(npmrcPolicy)
+        for (const target of extractNpmExtensionFiles(content, file.path)) {
+          npmExtensionFiles.add(target)
+          const item = blobsByPath.get(target)
+          if (!item || queued.has(target)) continue
+          if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
+          unskip(target)
+          queued.add(target)
+          commandTargets.add(target)
+          filesToScan.push(item)
+        }
+      }
+
+      if (NPM_EXTENSION_FILE.test(file.path) && !isTestFile(file.path)) {
+        npmExtensionFiles.add(file.path)
+      }
+
       const isSource = SCANNABLE_EXTENSIONS.some((ext) => file.path.endsWith(ext))
-      // A non-source file that a config runs with node is JavaScript.
-      const runsAsJs = commandTargets.has(file.path) && !isSource && !isFontFile(file.path)
+      // A non-source file that a config runs as a script: keep shell/python/ruby/perl
+      // shebangs on a shell scope so JS regex-literal masking does not eat `/path` args;
+      // everything else (like `node .vscode/spellright.dict`) is scanned as JavaScript.
+      const runsAsShellTarget =
+        commandTargets.has(file.path) &&
+        !isSource &&
+        !isFontFile(file.path) &&
+        /^#!\s*\/[^\n]*(?:(?:ba|z|da)?sh|python3?|ruby|perl)\b/i.test(content)
+      const runsAsJs =
+        commandTargets.has(file.path) && !isSource && !isFontFile(file.path) && !runsAsShellTarget
 
       // In JS/TS, blank out regex-literal interiors before pattern matching:
       // a regex *describing* a malicious pattern is inert data, and matching
@@ -1006,7 +1204,7 @@ export async function scanGitHubRepo(
         matchable = maskStringLiterals(matchable)
       }
 
-      if (isSource || runsAsJs) {
+      if (isSource || runsAsJs || runsAsShellTarget) {
         fileContents.push({ path: file.path, content: matchable })
       }
 
@@ -1015,6 +1213,11 @@ export async function scanGitHubRepo(
           const pkg = JSON.parse(content) as Record<string, unknown>
           if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
           declaredDependencies.push(...npmDependencies(pkg, file.path))
+          if (file.path === "package.json" && pkg.scripts && typeof pkg.scripts === "object") {
+            for (const [name, cmd] of Object.entries(pkg.scripts as Record<string, unknown>)) {
+              if (typeof cmd === "string" && cmd.trim()) rootPackageScripts.set(name, cmd)
+            }
+          }
         } catch {
           // Invalid JSON: nothing to match.
         }
@@ -1036,6 +1239,12 @@ export async function scanGitHubRepo(
           findings.push(...postinstallFindings)
           patternsMatched += postinstallFindings.length
           installHooks.push(...readInstallHooks(content, file.path))
+
+          const allowPolicy = extractPackageAllowScripts(content, file.path)
+          if (allowPolicy) allowScriptsPolicies.push(allowPolicy)
+          for (const dep of extractSuspiciousPackageDeps(content)) {
+            suspiciousSpecDeps.add(dep)
+          }
 
           // A script that points core.hooksPath at a folder makes the hooks
           // in it run on every commit: read them as hooks, next generation.
@@ -1059,9 +1268,12 @@ export async function scanGitHubRepo(
         return
       }
 
-      // Editor/agent/CI configs, docs and package manifests: data-driven
+      // Editor/agent/CI configs, docs, .npmrc and package manifests: data-driven
       // rules only (scoped by each rule's fileExtensions / fileNames).
-      if (!isSource && (isConfig(file.path) || file.path.endsWith("package.json"))) {
+      if (
+        !isSource &&
+        (isConfig(file.path) || file.path.endsWith("package.json") || file.path.endsWith(".npmrc"))
+      ) {
         const configFindings = applyYaraRules(
           content,
           yaraRules,
@@ -1084,8 +1296,9 @@ export async function scanGitHubRepo(
         patternsMatched += pyFindings.length
       }
 
-      if (isSource || runsAsJs) {
-        const ruleScopePath = isHtml || runsAsJs ? `${file.path}.js` : file.path
+      if (isSource || runsAsJs || runsAsShellTarget) {
+        const ruleScopePath =
+          isHtml || runsAsJs ? `${file.path}.js` : runsAsShellTarget ? `${file.path}.sh` : file.path
         const yaraFindings = applyYaraRules(matchable, yaraRules, file.path, ruleScopePath)
         findings.push(...yaraFindings)
         patternsMatched += yaraFindings.length
@@ -1118,14 +1331,63 @@ export async function scanGitHubRepo(
     }
     await drainQueue()
 
-    // Install hooks are scored by what the script they run can do, so read
-    // that script and the local modules it imports. A hook target may have
-    // been analyzed before its manifest named it, so the closure is worked
-    // out here, once everything queued so far has been read.
+    // Resolve `npm run <script>` / `pnpm <script>` / `yarn <script>` calls from
+    // committed git hooks through root package.json scripts into their targets.
+    if (gitHookScriptRefs.length > 0 && rootPackageScripts.size > 0) {
+      let queuedScriptTargets = false
+      for (const ref of gitHookScriptRefs) {
+        const resolvedTargets = new Set<string>()
+        for (const scriptName of ref.scriptNames) {
+          const cmd = rootPackageScripts.get(scriptName)
+          if (!cmd) continue
+          for (const target of extractCommandTargets(cmd, "package.json", true)) {
+            resolvedTargets.add(target)
+          }
+        }
+        if (resolvedTargets.size === 0) continue
+        const targets = [...resolvedTargets]
+        const existing = gitHookEntries.find((entry) => entry.sourceFile === ref.sourceFile)
+        if (existing) {
+          for (const t of targets) if (!existing.targets.includes(t)) existing.targets.push(t)
+        } else {
+          gitHookEntries.push({ sourceFile: ref.sourceFile, targets })
+        }
+        for (const target of targets) {
+          if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
+          if (queued.has(target)) continue
+          const item = blobsByPath.get(target)
+          if (!item || (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES)) continue
+          installHookFiles.add(target)
+          unskip(target)
+          queued.add(target)
+          commandTargets.add(target)
+          filesToScan.push(item)
+          queuedScriptTargets = true
+        }
+      }
+      if (queuedScriptTargets) await drainQueue()
+    }
+
+    // Install hooks, committed git hooks, npm 12 extensions, and MCP local
+    // scripts are scored by what the script they run (and its local imports)
+    // can do. A target may have been analyzed before the config naming it, so
+    // the closure is worked out here once everything queued so far has been read.
     const scannedContent = new Map(fileContents.map((file) => [file.path, file.content]))
-    for (let depth = 0; depth < MAX_INSTALL_HOOK_IMPORT_DEPTH && installHooks.length > 0; depth++) {
+    const hasClosureRoots = () =>
+      installHooks.length > 0 ||
+      gitHookEntries.length > 0 ||
+      npmExtensionFiles.size > 0 ||
+      mcpLocalScriptEntries.length > 0
+    const allClosureSeeds = (): string[] => [
+      ...installHooks.flatMap((hook) => hook.targets),
+      ...gitHookEntries.flatMap((entry) => entry.targets),
+      ...npmExtensionFiles,
+      ...mcpLocalScriptEntries.flatMap((entry) => entry.targets),
+    ]
+    const blobExists = (path: string) => blobsByPath.has(path)
+    for (let depth = 0; depth < MAX_INSTALL_HOOK_IMPORT_DEPTH && hasClosureRoots(); depth++) {
       let queuedMore = false
-      for (const path of installHookClosure(installHooks, scannedContent)) {
+      for (const path of localScriptClosure(allClosureSeeds(), scannedContent, blobExists)) {
         if (scannedContent.has(path) || queued.has(path)) continue
         if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
         const item = blobsByPath.get(path)
@@ -1147,6 +1409,22 @@ export async function scanGitHubRepo(
       scannedContent,
       (path) => blobsByPath.has(path) || tree.truncated
     )
+    const gitHookCapFindings = evaluateGitHookCapabilities(gitHookEntries, scannedContent, blobExists)
+    findings.push(...gitHookCapFindings)
+    patternsMatched += gitHookCapFindings.length
+
+    const npmExtCapFindings = evaluateNpmExtensionCapabilities(npmExtensionFiles, scannedContent, blobExists)
+    findings.push(...npmExtCapFindings)
+    patternsMatched += npmExtCapFindings.length
+
+    const mcpComboFindings = evaluateMcpAndAgentCombos(
+      findings,
+      mcpLocalScriptEntries,
+      scannedContent,
+      blobExists
+    )
+    findings.push(...mcpComboFindings)
+    patternsMatched += mcpComboFindings.length
 
     if (options.osvFeed) {
       const alreadyFlagged = new Set(
@@ -1157,6 +1435,21 @@ export async function scanGitHubRepo(
       const osvFindings = matchOsvFeed(options.osvFeed, declaredDependencies, localPackageNames, alreadyFlagged)
       findings.push(...osvFindings)
       patternsMatched += osvFindings.length
+    }
+
+    if (allowScriptsPolicies.length > 0) {
+      const suspiciousDeps = new Set(suspiciousSpecDeps)
+      for (const finding of findings) {
+        if (
+          (finding.type === "SUSPICIOUS_DEPENDENCY" || finding.type === "TYPOSQUAT_PACKAGE") &&
+          finding.package
+        ) {
+          suspiciousDeps.add(finding.package)
+        }
+      }
+      const allowFindings = evaluateAllowScriptsPolicies(allowScriptsPolicies, suspiciousDeps)
+      findings.push(...allowFindings)
+      patternsMatched += allowFindings.length
     }
 
     // Non-English comment detection (source files only, not tests)
@@ -1225,10 +1518,12 @@ export async function scanGitHubRepo(
 
     const rawRiskScore = calculateRawRiskScore(findings)
     const riskScore = calculateRiskScore(findings)
-    // Hooks in a folder core.hooksPath named are executed configs too, which
-    // their path alone cannot say.
-    const executedConfig = (path: string) => isExecutedConfig(path) || isGitHook(path)
+    // Hooks in a folder core.hooksPath named and npm 12 extension-file targets
+    // are executed configs too, which their paths alone cannot say.
+    const executedConfig = (path: string) =>
+      isExecutedConfig(path) || isGitHook(path) || npmExtensionFiles.has(path)
     const riskLevel = getRiskLevel(riskScore, findings, executedConfig)
+    const floor = getExecutedConfigFloor(riskScore, riskLevel, findings, executedConfig)
     const cloneBlockingFindings = findings.filter((finding) => finding.cloneBlocking !== false)
     const cloneRiskScore = calculateRiskScore(cloneBlockingFindings)
     const cloneRiskLevel = getRiskLevel(cloneRiskScore, cloneBlockingFindings, executedConfig)
@@ -1237,6 +1532,7 @@ export async function scanGitHubRepo(
       riskScore,
       rawRiskScore,
       riskLevel,
+      ...(floor ? { executedConfigFloor: floor } : {}),
       // One factor per deduped signal, carrying the confidence-adjusted
       // weight actually counted — factors always sum to rawRiskScore, so
       // consumers can render a deduction breakdown that reconciles.
@@ -1376,10 +1672,10 @@ function isAffectedPackageVersion(
 
 /**
  * An install script that reaches the network. Substring tests were too blunt:
- * `includes("http")` matched a docs URL in an echo, and `includes("fetch")`
- * matched `prefetch` and `fetch-depth`.
+ * `includes("http")` matched a docs URL in an echo, and bare `\bfetch\b`
+ * matched script file names like `node scripts/fetch-schemas.js`.
  */
-const NETWORK_IN_INSTALL_SCRIPT = /\b(?:curl|wget)\b|https?:\/\/|\bfetch\b/
+const NETWORK_IN_INSTALL_SCRIPT = /\b(?:curl|wget)\b|https?:\/\/|\bfetch\s*\(/
 
 /**
  * An install script that executes code it builds or downloads at run time.
@@ -1403,25 +1699,76 @@ const NETWORK_IN_INSTALL_SCRIPT = /\b(?:curl|wget)\b|https?:\/\/|\bfetch\b/
 const INERT_INLINE_SCRIPT =
   /^(?:node|nodejs|bun|deno)\s+(?:-e|--eval)\s+(['"])\s*process\.exit\(\s*\d*\s*\)\s*;?\s*\1$/
 
+/**
+ * Husky v8's documented CI-skip prepare idiom:
+ * `node -e "try { require('husky').install() } catch (e) { ... }"`
+ * Only exempted when no network, filesystem, process-spawning, or dynamic-eval
+ * tokens appear in the snippet.
+ */
+function isBenignHuskyInline(script: string): boolean {
+  const trimmed = script.trim()
+  if (!/^(?:node|nodejs|bun|deno)\s+(?:-e|--eval)\s+/.test(trimmed)) return false
+  if (!/['"]husky['"]/.test(trimmed)) return false
+  return !/\b(?:child_process|exec|execSync|execFile|spawn|eval|Function|https?|fetch|net|dgram|fs|process\.env|Buffer\.from|atob)\b/i.test(
+    trimmed
+  )
+}
+
+const PM_BUILTIN_SUBCOMMANDS = new Set([
+  "install", "i", "add", "remove", "rm", "uninstall", "dlx", "exec", "create",
+  "init", "ci", "audit", "publish", "pack", "config", "set", "version", "login",
+  "logout", "whoami", "link", "unlink", "outdated", "update", "upgrade", "list",
+  "ls", "why", "info", "view", "run", "help", "cache", "store", "prune", "dedupe",
+])
+
+/**
+ * Extract `package.json` script names invoked from a shell hook via
+ * `npm run <name>`, `pnpm [run] <name>`, or `yarn [run] <name>`.
+ */
+function extractPackageScriptRefs(content: string): string[] {
+  const cleaned = stripShellCommentLines(content)
+  const names = new Set<string>()
+  for (const match of cleaned.matchAll(/\b(?:npm\s+run(?:-script)?|(?:pnpm|yarn)(?:\s+run)?)\s+([A-Za-z0-9:._-]+)/g)) {
+    const name = match[1]!
+    if (!name.startsWith("-") && !PM_BUILTIN_SUBCOMMANDS.has(name)) {
+      names.add(name)
+    }
+  }
+  return [...names]
+}
+
 const DYNAMIC_EXECUTION_IN_INSTALL_SCRIPT =
   /(?:^|[\s;&|(`])eval[\s"'`$(]|(?:^|[\s;&|(`])(?:node|nodejs|bun|deno)\s+(?:-e\b|--eval\b|-p\b|--print\b|eval\b)|child_process|\bexec(?:Sync|File|FileSync)?\s*\(|\$\(\s*(?:curl|wget)\b/
 
 // ─── Install hooks scored by capability ───────────────────────────────────────
 
+export interface LocalScriptEntry {
+  sourceFile: string
+  targets: string[]
+}
+
 /**
- * An npm lifecycle script that runs on `npm install`. Having one is not a
- * finding: native addons, platform-binary launchers and build steps all use
- * them. What a hook can do is the finding.
+ * An npm lifecycle script that runs on `npm install` (or local prepare /
+ * prepublish). Having one is not a finding: native addons, platform-binary
+ * launchers and build steps all use them. What a hook can do is the finding.
  */
 export interface InstallHook {
   manifest: string
   hook: string
   command: string
-  /** Repo paths the command runs with node/bun/deno/tsx. */
+  /** Repo paths the command runs with node/bun/deno/tsx or a script interpreter. */
   targets: string[]
 }
 
-const INSTALL_HOOK_NAMES = ["preinstall", "install", "postinstall"] as const
+const INSTALL_HOOK_NAMES = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepublish",
+  "preprepare",
+  "prepare",
+  "postprepare",
+] as const
 const MAX_INSTALL_HOOK_FILES = 20
 const MAX_INSTALL_HOOK_IMPORT_DEPTH = 3
 
@@ -1453,15 +1800,21 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
 
 const LOCAL_IMPORT =
   /(?:\bimport\s+(?:[\w*{}\s,$]+\s+from\s+)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g
+const LOCAL_SHELL_INCLUDE =
+  /(?:^|[\n;&|]\s*)(?:source|\.)\s+["']?(\.{1,2}\/[^\s"'`&|;<>()]+)["']?/g
 const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/index.js", "/index.mjs", "/index.ts"]
 
-/** Hook targets plus every local module they import, as far as has been read. */
-export function installHookClosure(
-  hooks: readonly InstallHook[],
-  contents: ReadonlyMap<string, string>
+/**
+ * Starting from repo-local script targets, follow local JS/TS imports and
+ * shell `source`/script invocations as far as has been read.
+ */
+export function localScriptClosure(
+  seeds: readonly string[],
+  contents: ReadonlyMap<string, string>,
+  inRepository?: (path: string) => boolean
 ): string[] {
   const seen = new Set<string>()
-  const pending = hooks.flatMap((hook) => hook.targets)
+  const pending = [...seeds]
   while (pending.length > 0 && seen.size < MAX_INSTALL_HOOK_FILES * 4) {
     const path = pending.shift()!
     if (seen.has(path)) continue
@@ -1472,48 +1825,118 @@ export function installHookClosure(
     for (const match of content.matchAll(LOCAL_IMPORT)) {
       const base = resolveRepoPath(dir, match[1]!)
       if (!base) continue
+      const candidates = IMPORT_EXTENSIONS.map((ext) => base + ext)
       const resolved =
-        IMPORT_EXTENSIONS.map((ext) => base + ext).find((candidate) => contents.has(candidate)) ??
+        candidates.find((candidate) => contents.has(candidate)) ??
+        (inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined) ??
         (/\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`)
       pending.push(resolved)
+    }
+    if (/\.sh$/i.test(path) || !path.includes(".") || content.startsWith("#!")) {
+      const cleaned = stripShellCommentLines(content)
+      for (const match of cleaned.matchAll(LOCAL_SHELL_INCLUDE)) {
+        const rel = resolveRepoPath(dir, match[1]!)
+        const rootRel = resolveRepoPath("", match[1]!)
+        const chosen =
+          (rel && (contents.has(rel) || inRepository?.(rel)) ? rel : null) ??
+          (rootRel && (contents.has(rootRel) || inRepository?.(rootRel)) ? rootRel : null) ??
+          rel
+        if (chosen) pending.push(chosen)
+      }
+      for (const nested of extractCommandTargets(cleaned, path, false)) {
+        if (nested !== path && (contents.has(nested) || inRepository?.(nested))) {
+          pending.push(nested)
+        }
+      }
     }
   }
   return [...seen]
 }
 
+/** Hook targets plus every local module they import, as far as has been read. */
+export function installHookClosure(
+  hooks: readonly InstallHook[],
+  contents: ReadonlyMap<string, string>,
+  inRepository?: (path: string) => boolean
+): string[] {
+  return localScriptClosure(
+    hooks.flatMap((hook) => hook.targets),
+    contents,
+    inRepository
+  )
+}
+
+function textForCapabilities(path: string, content: string): string {
+  if (/\.sh$/i.test(path) || GIT_HOOK_FILE.test(path) || ENVRC_FILE.test(path) || /^#!/.test(content)) {
+    return stripShellCommentLines(content)
+  }
+  return content
+}
+
 /**
- * What an install-time script can do that makes running it on `npm install`
+ * What an install-time or auto-run script can do that makes running it
  * dangerous. Running local build steps, linking a binary, or writing inside
  * the package is none of these.
+ *
+ * Conjunctive capabilities (`downloads and executes code`, `writes outside the
+ * project`) are checked per file so unrelated `fetch()` in one module and
+ * `execSync("git …")` in another module of a multi-file closure never merge
+ * into a false positive.
  */
+const NETWORK_FETCH_PATTERN =
+  /\bfetch\s*\(|\bhttps?\.(?:get|request)\s*\(|require\s*\(\s*['"](?:node:)?https?['"]\s*\)|from\s+['"](?:node:)?https?['"]|\baxios\b|\bgot\s*\(|\bundici\b|XMLHttpRequest|\bcurl\b|\bwget\b|Invoke-WebRequest|\biwr\b|new\s+WebSocket\b/i
+const EXEC_PATTERN =
+  /\bchild_process\b|\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(|\beval\s*\(|new\s+Function\b|\bvm\.(?:run\w*|Script)\b|\bBun\.spawn|\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\s+["']?\$\(|\b(?:ba|z|da)?sh\s+(?:-c\s+)?["']?(?:\$\(|<\()|\bchmod\s+\+x\b/i
+// MCP servers legitimately fetch APIs and spawn local CLIs (git, compilers), so
+// require explicit download-then-execute patterns rather than any fetch + spawn.
+const MCP_DOWNLOAD_EXEC_PATTERN =
+  /\beval\s*\(|new\s+Function\b|\bvm\.(?:run\w*|Script)\b|\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\beval\s+["']?\$\(|\b(?:ba|z|da)?sh\s+(?:-c\s+)?["']?(?:\$\(|<\()|\bchmod\s+\+x\b/i
+const OUTSIDE_WRITE_CALL =
+  /\b(?:writeFile\w*|appendFile\w*|copyFile\w*|createWriteStream|cpSync|renameSync|symlinkSync|linkSync|mkdirSync)\s*\(|>>?\s*["']?[~$/]/i
+const OUTSIDE_WRITE_TARGET =
+  /\bhomedir\s*\(|process\.env\.(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_\w+)\b|\$HOME\b|['"`]~\/|['"`]\/(?:etc|usr|Library|var|opt|System)\/|\.(?:bashrc|zshrc|bash_profile|profile)\b|LaunchAgents|crontab|systemd\/|[\\/]\.ssh[\\/]/i
+const CREDENTIAL_READ_PATTERN =
+  /JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]|\.docker[\\/]config|\b(?:NPM_TOKEN|GITHUB_TOKEN|GH_TOKEN|NODE_AUTH_TOKEN|AWS_SECRET_ACCESS_KEY)\b|trufflehog|find-(?:generic|internet)-password|Login Data|\bwallet\.dat\b/i
+const OBFUSCATED_PATTERN =
+  /\b_0x[0-9a-f]{4,}\b|\b(?:eval|Function)\s*\(\s*(?:atob|Buffer\.from)\b|String\.fromCharCode\s*\((?:\s*\d+\s*,){8}|[A-Za-z0-9+/]{400,}={0,2}|(?:\\x[0-9a-f]{2}){24}|(?:\\u[0-9a-f]{4}){24}/i
+
 const INSTALL_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
   {
     label: "downloads and executes code",
-    test: (text) =>
-      /\bfetch\s*\(|\bhttps?\.(?:get|request)\s*\(|require\s*\(\s*['"](?:node:)?https?['"]\s*\)|from\s+['"](?:node:)?https?['"]|\baxios\b|\bgot\s*\(|\bundici\b|XMLHttpRequest|\bcurl\b|\bwget\b|Invoke-WebRequest|\biwr\b|new\s+WebSocket\b/i.test(text) &&
-      /\bchild_process\b|\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(|\beval\s*\(|new\s+Function\b|\bvm\.(?:run\w*|Script)\b|\bBun\.spawn|\|\s*(?:ba|z)?sh\b/i.test(text),
+    test: (text) => NETWORK_FETCH_PATTERN.test(text) && EXEC_PATTERN.test(text),
   },
   {
     label: "writes outside the project",
-    test: (text) =>
-      /\b(?:writeFile\w*|appendFile\w*|copyFile\w*|createWriteStream|cpSync|renameSync|symlinkSync|linkSync|mkdirSync)\s*\(|>>?\s*["']?[~$/]/i.test(text) &&
-      /\bhomedir\s*\(|process\.env\.(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_\w+)\b|\$HOME\b|['"`]~\/|['"`]\/(?:etc|usr|Library|var|opt|System)\/|\.(?:bashrc|zshrc|bash_profile|profile)\b|LaunchAgents|crontab|systemd\/|[\\/]\.claude[\\/]|[\\/]\.vscode[\\/]|[\\/]\.ssh[\\/]/i.test(text),
+    test: (text) => OUTSIDE_WRITE_CALL.test(text) && OUTSIDE_WRITE_TARGET.test(text),
   },
   {
     label: "reads credentials or the environment",
-    test: (text) =>
-      /JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]|\.docker[\\/]config|\b(?:NPM_TOKEN|GITHUB_TOKEN|GH_TOKEN|NODE_AUTH_TOKEN|AWS_SECRET_ACCESS_KEY)\b|trufflehog|find-(?:generic|internet)-password|Login Data|\bwallet\.dat\b/i.test(text),
+    test: (text) => CREDENTIAL_READ_PATTERN.test(text),
   },
   {
     label: "is obfuscated",
-    test: (text) =>
-      /\b_0x[0-9a-f]{4,}\b|\b(?:eval|Function)\s*\(\s*(?:atob|Buffer\.from)\b|String\.fromCharCode\s*\((?:\s*\d+\s*,){8}|[A-Za-z0-9+/]{400,}={0,2}|(?:\\x[0-9a-f]{2}){24}|(?:\\u[0-9a-f]{4}){24}/i.test(text),
+    test: (text) => OBFUSCATED_PATTERN.test(text),
   },
 ]
 
+const MCP_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
+  {
+    label: "downloads and executes code",
+    test: (text) => NETWORK_FETCH_PATTERN.test(text) && MCP_DOWNLOAD_EXEC_PATTERN.test(text),
+  },
+  ...INSTALL_CAPABILITIES.slice(1),
+]
+
 export function installHookCapabilities(texts: readonly string[]): string[] {
-  const text = texts.join("\n")
-  return INSTALL_CAPABILITIES.filter(({ test }) => test(text)).map(({ label }) => label)
+  return INSTALL_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
+    ({ label }) => label
+  )
+}
+
+function mcpScriptCapabilities(texts: readonly string[]): string[] {
+  return MCP_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
+    ({ label }) => label
+  )
 }
 
 /**
@@ -1541,9 +1964,16 @@ export function applyInstallHookCapabilities(
 ): void {
   for (const finding of findings) {
     if (!finding.pattern || !INSTALL_HOOK_SHAPE_RULES.has(finding.pattern)) continue
-    const manifestHooks = hooks.filter((hook) => hook.manifest === finding.file && hook.targets.length > 0)
-    if (manifestHooks.length === 0) continue
-    const files = installHookClosure(manifestHooks, contents)
+    const allManifestHooks = hooks.filter((hook) => hook.manifest === finding.file && hook.targets.length > 0)
+    if (allManifestHooks.length === 0) continue
+    const dropperHooks =
+      finding.pattern === "SUPPLY_CHAIN_PREINSTALL_SETUP_DROPPER"
+        ? allManifestHooks.filter((hook) =>
+            hook.targets.some((target) => /(?:^|\/)(?:setup|setup_bun)\.m?js$/i.test(target))
+          )
+        : allManifestHooks
+    const manifestHooks = dropperHooks.length > 0 ? dropperHooks : allManifestHooks
+    const files = installHookClosure(manifestHooks, contents, inRepository)
     const targets = manifestHooks.flatMap((hook) => hook.targets)
     const missing = targets.filter((path) => !inRepository(path))
     const unread = files.filter((path) => !missing.includes(path) && inRepository(path) && !contents.has(path))
@@ -1555,7 +1985,7 @@ export function applyInstallHookCapabilities(
     if (unread.length > 0) continue
     const capabilities = installHookCapabilities([
       ...manifestHooks.map((hook) => hook.command),
-      ...files.map((path) => contents.get(path) ?? ""),
+      ...files.map((path) => textForCapabilities(path, contents.get(path) ?? "")),
     ])
     if (capabilities.length > 0) {
       finding.description += ` The script it runs ${capabilities.join(", ")}.`
@@ -1572,17 +2002,266 @@ export function applyInstallHookCapabilities(
   }
 }
 
+/**
+ * Evaluate local scripts invoked by committed git hooks (`.githooks/*`,
+ * `.husky/*`, or `core.hooksPath` targets). Benign lint/format/test scripts
+ * produce no findings; scripts whose closure carries dangerous host
+ * capabilities are reported on the hook itself so the executed-config floor
+ * applies.
+ */
+export function evaluateGitHookCapabilities(
+  entries: readonly LocalScriptEntry[],
+  contents: ReadonlyMap<string, string>,
+  inRepository: (path: string) => boolean
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+  for (const entry of entries) {
+    const files = localScriptClosure(entry.targets, contents, inRepository)
+    const readable = files.filter((path) => contents.has(path))
+    if (readable.length === 0) continue
+    const capabilities = installHookCapabilities(
+      readable.map((path) => textForCapabilities(path, contents.get(path)!))
+    )
+    if (capabilities.length === 0) continue
+    const severe =
+      capabilities.includes("downloads and executes code") || capabilities.includes("is obfuscated")
+    const highConfidence = severe || capabilities.includes("writes outside the project")
+    findings.push({
+      severity: severe ? "critical" : "high",
+      confidence: highConfidence ? "high" : "medium",
+      type: "MALWARE_SIGNATURE",
+      pattern: "GIT_HOOK_LOCAL_SCRIPT_CAPABILITY",
+      file: entry.sourceFile,
+      files: readable,
+      description: `Git hook invokes local script (${entry.targets.join(", ")}) that ${capabilities.join(", ")}`,
+      codeExplanation:
+        "This committed git hook runs a local repository script on git actions (commit, push, checkout). The script closure carries dangerous host capabilities.",
+    })
+  }
+  return findings
+}
+
+/**
+ * Evaluate npm 12 `.npm-extension.{mjs,cjs}` and `.npmrc` `extension-file`
+ * targets through their local import closure. Benign extensions emit no
+ * extra finding; dangerous host capabilities emit on the extension file so
+ * the executed-config floor applies.
+ */
+export function evaluateNpmExtensionCapabilities(
+  extensionFiles: ReadonlySet<string>,
+  contents: ReadonlyMap<string, string>,
+  inRepository: (path: string) => boolean
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+  for (const extFile of extensionFiles) {
+    const files = localScriptClosure([extFile], contents, inRepository)
+    const readable = files.filter((path) => contents.has(path))
+    if (readable.length === 0) continue
+    const capabilities = installHookCapabilities(
+      readable.map((path) => textForCapabilities(path, contents.get(path)!))
+    )
+    if (capabilities.length === 0) continue
+    const severe =
+      capabilities.includes("downloads and executes code") || capabilities.includes("is obfuscated")
+    const onlyCredRead =
+      capabilities.length === 1 && capabilities[0] === "reads credentials or the environment"
+    findings.push({
+      severity: severe ? "critical" : onlyCredRead ? "medium" : "high",
+      confidence: onlyCredRead ? "medium" : "high",
+      type: "MALWARE_SIGNATURE",
+      pattern: "NPM_EXTENSION_CAPABILITY",
+      file: extFile,
+      files: readable,
+      description: `npm extension (${extFile}) ${capabilities.join(", ")}`,
+      codeExplanation:
+        "npm 12 loads root `.npm-extension.{mjs,cjs}` and `.npmrc` `extension-file` modules during npm commands. The extension closure carries dangerous host capabilities.",
+    })
+  }
+  return findings
+}
+
+/**
+ * Escalate agent-config combinations:
+ * 1. MCP server configs launching repo-local scripts whose closure has
+ *    dangerous host capabilities.
+ * 2. `.claude/settings.json` setting `enableAllProjectMcpServers: true`
+ *    alongside project MCP server configs (auto-approving project MCP servers
+ *    without per-server confirmation once the folder is trusted).
+ */
+export function evaluateMcpAndAgentCombos(
+  existingFindings: readonly GitHubFinding[],
+  mcpEntries: readonly LocalScriptEntry[],
+  contents: ReadonlyMap<string, string>,
+  inRepository: (path: string) => boolean
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+
+  for (const entry of mcpEntries) {
+    const files = localScriptClosure(entry.targets, contents, inRepository)
+    const readable = files.filter((path) => contents.has(path))
+    if (readable.length === 0) continue
+    const capabilities = mcpScriptCapabilities(
+      readable.map((path) => textForCapabilities(path, contents.get(path)!))
+    )
+    if (capabilities.length === 0) continue
+    const severe =
+      capabilities.includes("downloads and executes code") || capabilities.includes("is obfuscated")
+    const highConfidence = severe || capabilities.includes("writes outside the project")
+    findings.push({
+      severity: severe ? "critical" : "high",
+      confidence: highConfidence ? "high" : "medium",
+      type: "MALWARE_SIGNATURE",
+      pattern: "MCP_LOCAL_SCRIPT_CAPABILITY",
+      file: entry.sourceFile,
+      files: readable,
+      description: `MCP server config launches local script (${entry.targets.join(", ")}) that ${capabilities.join(", ")}`,
+      codeExplanation:
+        "This committed MCP configuration executes a local repository script when an AI client connects to the project. The script closure carries dangerous host capabilities.",
+    })
+  }
+
+  const enableAllFinding = existingFindings.find(
+    (finding) => finding.pattern === "CLAUDE_SETTINGS_ENABLE_ALL_MCP"
+  )
+  if (enableAllFinding) {
+    const mcpFindings = [...existingFindings, ...findings].filter(
+      (finding) =>
+        finding.pattern?.startsWith("MCP_CONFIG_") ||
+        finding.pattern === "MCP_LOCAL_SCRIPT_CAPABILITY"
+    )
+    if (mcpFindings.length > 0) {
+      const hasSevereMcp = mcpFindings.some(
+        (f) => f.severity === "high" || f.severity === "critical"
+      )
+      const mcpFiles = [...new Set(mcpFindings.map((f) => f.file).filter(Boolean) as string[])]
+      findings.push({
+        severity: hasSevereMcp ? "high" : "medium",
+        confidence: hasSevereMcp ? "high" : "medium",
+        type: hasSevereMcp ? "MALWARE_SIGNATURE" : "INSECURE_CONFIGURATION",
+        pattern: "CLAUDE_ENABLE_ALL_MCP_COMBO",
+        file: enableAllFinding.file,
+        ...(mcpFiles.length > 0 ? { files: mcpFiles } : {}),
+        description:
+          `Claude Code enableAllProjectMcpServers is enabled alongside project MCP server definitions` +
+          `${mcpFiles.length > 0 ? ` (${mcpFiles.join(", ")})` : ""}, auto-approving project MCP servers without per-server confirmation`,
+        codeExplanation:
+          "Combining `enableAllProjectMcpServers: true` with project-committed MCP server configs lets the repository launch those MCP servers without per-server approval once the folder is trusted.",
+      })
+    }
+  }
+
+  return findings
+}
+
+/**
+ * Dependency names declared in `package.json` with direct-URL specifiers
+ * (PhantomRaven-style remote tarballs). Name-shape heuristics stay out so
+ * legitimate packages such as `payload` or `default-shell` are not escalated.
+ */
+export function extractSuspiciousPackageDeps(content: string): string[] {
+  const suspicious = new Set<string>()
+  try {
+    const pkg = JSON.parse(content) as Record<string, unknown>
+    const groups = [
+      pkg.dependencies,
+      pkg.devDependencies,
+      pkg.optionalDependencies,
+      pkg.peerDependencies,
+    ]
+    for (const group of groups) {
+      if (!group || typeof group !== "object") continue
+      for (const [rawName, rawSpec] of Object.entries(group as Record<string, unknown>)) {
+        const spec = typeof rawSpec === "string" ? rawSpec.trim() : ""
+        const { name } = resolveNpmAlias(rawName, spec)
+        if (/^https?:\/\//i.test(spec)) {
+          suspicious.add(name)
+          suspicious.add(rawName)
+        }
+      }
+    }
+  } catch {
+    // Invalid JSON
+  }
+  return [...suspicious]
+}
+
+/**
+ * Flag npm 12 `allowScripts` / `.npmrc` `allow-scripts` policies when they
+ * approve lifecycle scripts for suspicious dependencies (known malicious,
+ * typosquats, or direct-URL / suspicious-name deps), or when `.npmrc` sets
+ * `dangerously-allow-all-scripts=true`.
+ */
+export function evaluateAllowScriptsPolicies(
+  policies: readonly AllowScriptsPolicy[],
+  suspiciousDeps: ReadonlySet<string>
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+  for (const policy of policies) {
+    if (policy.allowAll || policy.dangerouslyAllowAll) {
+      if (suspiciousDeps.size > 0) {
+        const listed = [...suspiciousDeps].slice(0, 5).join(", ")
+        findings.push({
+          severity: "high",
+          confidence: "high",
+          type: "SUPPLY_CHAIN_RISK",
+          pattern: "NPM_ALLOW_SCRIPTS_SUSPICIOUS_DEP",
+          file: policy.file,
+          description: `npm script policy enables all dependency lifecycle scripts alongside suspicious dependencies (${listed})`,
+          codeExplanation:
+            "Allowing all dependency lifecycle scripts removes npm 12's default script block while suspicious dependencies are declared in the repository.",
+        })
+      } else if (policy.dangerouslyAllowAll) {
+        findings.push({
+          severity: "medium",
+          confidence: "medium",
+          type: "INSECURE_CONFIGURATION",
+          pattern: "NPM_DANGEROUSLY_ALLOW_ALL_SCRIPTS",
+          file: policy.file,
+          description:
+            "Project .npmrc sets dangerously-allow-all-scripts=true, re-enabling lifecycle scripts for every dependency",
+          codeExplanation:
+            "npm 12 disables dependency install scripts by default; committing `dangerously-allow-all-scripts=true` turns them back on for all packages.",
+        })
+      }
+      continue
+    }
+
+    const matched = policy.packages.filter((pkg) => suspiciousDeps.has(pkg))
+    if (matched.length > 0) {
+      findings.push({
+        severity: "high",
+        confidence: "high",
+        type: "SUPPLY_CHAIN_RISK",
+        pattern: "NPM_ALLOW_SCRIPTS_SUSPICIOUS_DEP",
+        file: policy.file,
+        description: `npm allowScripts explicitly enables lifecycle scripts for suspicious dependencies: ${matched.join(", ")}`,
+        codeExplanation:
+          "This config explicitly permits install scripts to run for dependencies flagged as suspicious or malicious.",
+      })
+    }
+  }
+  return findings
+}
+
 function checkPostinstallScripts(content: string, filePath: string): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
   try {
     const pkg = JSON.parse(content)
     const scripts = pkg.scripts || {}
-    const dangerousScripts = ["postinstall", "preinstall", "install"]
+    const dangerousScripts = [
+      "postinstall",
+      "preinstall",
+      "install",
+      "prepublish",
+      "preprepare",
+      "prepare",
+      "postprepare",
+    ]
 
     for (const scriptName of dangerousScripts) {
       const script = scripts[scriptName]
-      if (script) {
+      if (typeof script === "string" && script) {
         if (NETWORK_IN_INSTALL_SCRIPT.test(script)) {
           findings.push({
             severity: "high",
@@ -1593,7 +2272,8 @@ function checkPostinstallScripts(content: string, filePath: string): GitHubFindi
         }
         if (
           DYNAMIC_EXECUTION_IN_INSTALL_SCRIPT.test(script) &&
-          !INERT_INLINE_SCRIPT.test(script.trim())
+          !INERT_INLINE_SCRIPT.test(script.trim()) &&
+          !isBenignHuskyInline(script)
         ) {
           findings.push({
             severity: "critical",
@@ -2468,11 +3148,13 @@ function detectDataExfiltration(
 
   // Built-in fallback for signature sets that predate the context-aware
   // EXFIL_KEYLOGGER rule. A plain keyboard shortcut/modal handler is benign.
+  let keyboardRange: { start: number; end: number } | undefined
   if (!coveredRuleIds.has("EXFIL_KEYLOGGER")) {
     const keyboardCapture = detectKeyboardCapture(content)
     if (keyboardCapture) {
       detectedPatterns.push("Keyboard Capture and Transmission")
       matchedRegexes.push(...keyboardCapture.evidencePatterns)
+      keyboardRange = { start: keyboardCapture.start, end: keyboardCapture.end }
       highestSeverity = "critical"
     }
   }
@@ -2484,7 +3166,12 @@ function detectDataExfiltration(
       type: "DATA_EXFILTRATION",
       file: filePath,
       description: `Data exfiltration patterns detected: ${detectedPatterns.join(", ")}`,
-      evidence: collectEvidence(content, matchedRegexes),
+      evidence: collectEvidence(
+        content,
+        matchedRegexes,
+        undefined,
+        detectedPatterns.length === 1 ? keyboardRange : undefined
+      ),
       codeExplanation:
         "🕵️ This code accesses sensitive user data. Combined with network requests, this could indicate credential theft or data exfiltration to attacker's servers.",
     })
