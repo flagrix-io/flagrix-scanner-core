@@ -1969,27 +1969,46 @@ export async function scanFileTree(
     filesToScan.push(item)
   }
 
+  // Lookup sets per entry, so a hook with tens of thousands of targets merges
+  // in linear time.
+  const entryIndexes = new WeakMap<
+    LocalScriptEntry[],
+    Map<string, { entry: LocalScriptEntry; targets: Set<string>; pairs: Set<string>; dirs: Set<string> }>
+  >()
   const mergeLocalScriptEntry = (
     list: LocalScriptEntry[],
     sourceFile: string,
     invocations: readonly LocalScriptInvocation[]
   ) => {
     if (invocations.length === 0) return
-    let entry = list.find((item) => item.sourceFile === sourceFile)
-    if (!entry) {
-      entry = { sourceFile, targets: [], invocations: [] }
-      list.push(entry)
+    let bySource = entryIndexes.get(list)
+    if (!bySource) {
+      bySource = new Map()
+      entryIndexes.set(list, bySource)
     }
+    let index = bySource.get(sourceFile)
+    if (!index) {
+      const entry: LocalScriptEntry = { sourceFile, targets: [], invocations: [] }
+      list.push(entry)
+      index = { entry, targets: new Set(), pairs: new Set(), dirs: new Set() }
+      bySource.set(sourceFile, index)
+    }
+    const { entry } = index
     entry.invocations ??= []
     for (const inv of invocations) {
-      if (!entry.targets.includes(inv.target)) entry.targets.push(inv.target)
-      const exists = entry.invocations.some(
-        (existing) => existing.target === inv.target && existing.workingDir === inv.workingDir
-      )
-      if (!exists) entry.invocations.push(inv)
-      if (inv.workingDir !== undefined) {
+      if (!index.targets.has(inv.target)) {
+        index.targets.add(inv.target)
+        entry.targets.push(inv.target)
+      }
+      const pair = `${inv.workingDir === undefined ? "\u0001" : inv.workingDir}\0${inv.target}`
+      if (!index.pairs.has(pair)) {
+        index.pairs.add(pair)
+        entry.invocations.push(inv)
+      }
+      if (inv.workingDir !== undefined && !index.dirs.has(inv.workingDir)) {
+        index.dirs.add(inv.workingDir)
         entry.workingDirs ??= []
-        if (!entry.workingDirs.includes(inv.workingDir)) entry.workingDirs.push(inv.workingDir)
+        entry.workingDirs.push(inv.workingDir)
       }
     }
   }
@@ -3450,7 +3469,8 @@ interface ParsedScriptRefs {
 
 /**
  * Which imports of a script (by index) resolve to no file in the tree:
- * 1 = none, 2 = found. The tree doesn't change during a scan, so later walks
+ * 1 = none, 2 = found, 3 = none by exact path (past `MAX_RESOLVED_REFS`, so
+ * symlinks and other spellings weren't tried). The tree doesn't change during a scan, so later walks
  * skip the lookups for imports that already led nowhere. Read files can
  * still be added between walks, so `contents` and `size` record the read
  * files those imports were last checked against.
@@ -3505,13 +3525,19 @@ function entryInvocations(
 // How many queued script references one closure walk keeps. Only files with
 // content count toward the expansion limit, so references to files that
 // aren't there can't push the real one out; this cap keeps a script with tens
-// of thousands of imports from making the walk itself slow.
+// of thousands of references from making the walk itself slow.
 const MAX_CLOSURE_PENDING = 1_024
-const MAX_RESOLVED_IMPORTS = 1_024
+// Following symlinks and other spellings costs more than an exact lookup, so
+// only the first references of each kind in a script get it. A later one
+// that isn't found by exact path marks the walk as incomplete.
+const MAX_RESOLVED_REFS = 1_024
 
 interface ClosureResult {
   paths: string[]
-  /** The walk stopped at a limit while references were still queued. */
+  /**
+   * The walk didn't follow everything: it stopped at a limit, or a reference
+   * was looked up by exact path only and not found.
+   */
   truncated: boolean
 }
 
@@ -3525,43 +3551,55 @@ function localScriptClosureInvocations(
 ): ClosureResult {
   const rootIndex = toProjectRootIndex(projectRoots)
   const seenPaths = new Set<string>()
-  const seenStates = new Set<string>()
+  const queuedStates = new Set<string>()
   const pending: Array<{ path: string; cwd?: string }> = []
   let head = 0
   let truncated = false
+  // Each (working dir, path) state is queued at most once. When the queue is
+  // full, nothing more is added, but what is already queued is still walked.
+  const queueFull = () => pending.length - head >= MAX_CLOSURE_PENDING
   const enqueue = (path: string, cwd: string | undefined): boolean => {
-    if (pending.length - head >= MAX_CLOSURE_PENDING) {
+    const key = `${cwd ?? ""}\0${path}`
+    if (queuedStates.has(key)) return true
+    if (queueFull()) {
       truncated = true
       return false
     }
-    if (!seenStates.has(`${cwd ?? ""}\0${path}`)) pending.push({ path, cwd })
+    queuedStates.add(key)
+    pending.push({ path, cwd })
     return true
   }
-  for (const seed of seeds) {
-    if (!enqueue(seed.target, seed.workingDir)) break
-  }
-  const pickExisting = (candidate: string | null): string | null => {
+  const exists = (path: string) => contents.has(path) || Boolean(inRepository?.(path))
+  const pickExisting = (candidate: string | null, useResolver: boolean): string | null => {
     if (!candidate) return null
-    if (contents.has(candidate) || inRepository?.(candidate)) return candidate
-    if (resolvePath) {
+    if (exists(candidate)) return candidate
+    if (resolvePath && useResolver) {
       const resolved = resolvePath(candidate)
-      if (resolved && (contents.has(resolved) || inRepository?.(resolved))) return resolved
+      if (resolved && exists(resolved)) return resolved
     }
     return null
   }
+  seeds.forEach((seed, i) => {
+    if (!inRepository) {
+      enqueue(seed.target, seed.workingDir)
+      return
+    }
+    const found = pickExisting(seed.target, i < MAX_RESOLVED_REFS)
+    if (found) enqueue(found, seed.workingDir)
+    // A seed that isn't in the tree has nothing to walk.
+    else if (resolvePath && i >= MAX_RESOLVED_REFS) truncated = true
+  })
   let expandedStates = 0
   const maxExpandedStates = MAX_INSTALL_HOOK_FILES * 4
-  expand: while (head < pending.length && expandedStates < maxExpandedStates) {
+  while (head < pending.length && expandedStates < maxExpandedStates) {
     const { path, cwd } = pending[head++]!
-    const stateKey = `${cwd ?? ""}\0${path}`
-    if (seenStates.has(stateKey)) continue
-    seenStates.add(stateKey)
     seenPaths.add(path)
     const content = contents.get(path)
     if (content === undefined) continue
     expandedStates++
     const parsed = parseScriptRefs(path, content, parseCache)
     const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+
     let lookups: ImportLookups | undefined
     if (inRepository && parseCache) {
       parsed.importLookups ??= new WeakMap()
@@ -3572,38 +3610,47 @@ function localScriptClosureInvocations(
       }
     }
     const readUnchanged = lookups?.contents === contents && lookups.size === contents.size
+    let importsDone = true
     for (let i = 0; i < parsed.imports.length; i++) {
-      if (readUnchanged && lookups!.result[i] === 1) continue
+      if (queueFull()) {
+        truncated = true
+        importsDone = false
+        break
+      }
+      const known = lookups?.result[i] ?? 0
+      if (readUnchanged && (known === 1 || known === 3)) {
+        if (known === 3) truncated = true
+        continue
+      }
       const base = resolveRepoPath(dir, parsed.imports[i]!)
       if (!base) continue
       const candidates = IMPORT_EXTENSIONS.map((ext) => base + ext)
       let resolved = candidates.find((candidate) => contents.has(candidate))
       if (resolved !== undefined) {
         if (lookups) lookups.result[i] = 2
-      } else if (lookups?.result[i] !== 1) {
+      } else if (known !== 1 && known !== 3) {
         resolved = inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined
-        // Following symlinks and other spellings costs more than an exact
-        // lookup, so only the first imports of a script get it.
-        const viaResolver = resolvePath !== undefined && i < MAX_RESOLVED_IMPORTS
+        const viaResolver = resolvePath !== undefined && i < MAX_RESOLVED_REFS
         if (resolved === undefined && viaResolver) {
           resolved = candidates
             .map((candidate) => resolvePath(candidate))
-            .find((candidate): candidate is string =>
-              candidate !== undefined && (contents.has(candidate) || Boolean(inRepository?.(candidate)))
-            )
+            .find((candidate): candidate is string => candidate !== undefined && exists(candidate))
         }
-        if (lookups) lookups.result[i] = resolved === undefined ? 1 : 2
+        if (lookups) lookups.result[i] = resolved !== undefined ? 2 : viaResolver || !resolvePath ? 1 : 3
+      }
+      if (resolved === undefined && inRepository && resolvePath && i >= MAX_RESOLVED_REFS) {
+        truncated = true
       }
       // When the caller can tell what's in the tree, an import of a file
       // that isn't there leads nowhere, so don't queue it.
       resolved ??= inRepository ? undefined : /\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`
-      if (resolved === undefined) continue
-      if (!enqueue(resolved, cwd)) break expand
+      if (resolved !== undefined) enqueue(resolved, cwd)
     }
-    if (lookups) {
+    if (lookups && importsDone) {
       lookups.contents = contents
       lookups.size = contents.size
     }
+
     if (parsed.isShell) {
       const shellBases: string[] = []
       const addShellBase = (base: string) => {
@@ -3618,44 +3665,36 @@ function localScriptClosureInvocations(
       if (enclosing !== null) addShellBase(enclosing)
       addShellBase("")
 
-      for (const rawInclude of parsed.shellIncludes) {
+      const refs = [
+        ...parsed.shellIncludes.map((ref) => ({ ref, include: true })),
+        ...parsed.rawCommands.map((ref) => ({ ref, include: false })),
+      ]
+      // Shell refs resolve against the working dir, so they can't be cached
+      // per script like imports. Only the first ones are followed; a script
+      // with more is marked as not fully walked.
+      for (let i = 0; i < refs.length; i++) {
+        if (queueFull() || i >= MAX_RESOLVED_REFS) {
+          truncated = true
+          break
+        }
+        const { ref, include } = refs[i]!
         let chosen: string | null = null
         let fallback: string | null = null
         for (const base of shellBases) {
-          const candidate = resolveRepoPath(base, rawInclude)
+          const candidate = resolveRepoPath(base, ref)
           if (!candidate) continue
+          if (!include && /(?:^|\/)node_modules\//.test(candidate)) continue
           if (fallback === null) fallback = candidate
-          const existing = pickExisting(candidate)
-          if (existing) {
-            chosen = existing
-            break
-          }
+          chosen = pickExisting(candidate, true)
+          if (chosen) break
         }
-        if (!inRepository) chosen ??= fallback
-        if (chosen && !enqueue(chosen, cwd)) break expand
-      }
-      for (const rawTarget of parsed.rawCommands) {
-        for (const base of shellBases) {
-          const candidate = resolveRepoPath(base, rawTarget)
-          if (!candidate || /(?:^|\/)node_modules\//.test(candidate)) continue
-          const chosen = pickExisting(candidate)
-          if (chosen) {
-            if (chosen !== path && !enqueue(chosen, cwd)) break expand
-            break
-          }
-        }
+        // Without a tree to check against, a `source` target is still followed.
+        if (!chosen && include && !inRepository) chosen = fallback
+        if (chosen && chosen !== path) enqueue(chosen, cwd)
       }
     }
   }
-  if (!truncated) {
-    for (let i = head; i < pending.length; i++) {
-      const next = pending[i]!
-      if (!seenStates.has(`${next.cwd ?? ""}\0${next.path}`)) {
-        truncated = true
-        break
-      }
-    }
-  }
+  if (head < pending.length) truncated = true
   return { paths: [...seenPaths], truncated }
 }
 
