@@ -186,10 +186,11 @@ describe("the verdict floor for configs a tool executes", () => {
     expect(getRiskLevel(calculateRiskScore(findings), findings)).toBe("medium")
   })
 
-  it("covers bundler, lint and test configs and committed hooks", () => {
+  it("covers bundler, lint and test configs, committed hooks, and local .git/config + .git/hooks", () => {
     for (const file of [
       "next.config.mjs", "apps/web/vite.config.ts", "postcss.config.cjs",
       ".eslintrc.cjs", ".githooks/pre-commit", ".husky/pre-push",
+      ".git/hooks/pre-commit", ".git/config",
     ]) {
       expect(getRiskLevel(0.15, [inFile(padding, file)])).toBe("medium")
     }

@@ -132,6 +132,127 @@ export interface ExecutedConfigFloor {
   files: string[]
 }
 
+// ─── Source-agnostic file tree scanning ──────────────────────────────────────
+
+export type ScanSourceKind = "github" | "local" | "archive" | "tree"
+
+export interface ScanSource {
+  kind: ScanSourceKind
+  /** Human-readable label for the scanned target (e.g. "owner/repo", "./dir", "fixture.zip"). */
+  label: string
+  /** Optional URI or filesystem path for provenance. */
+  location?: string
+  /** Optional ref, branch, or tag name. */
+  ref?: string
+}
+
+export type ScanReadMode = "tarball" | "per-file" | "local" | "archive" | "tree"
+
+export interface FileTreeEntry {
+  /** Forward-slash relative path within the tree (e.g. "src/index.ts", ".git/config"). */
+  path: string
+  /** Size in bytes when known (used for per-file caps and snapshot byte budgets). */
+  size?: number
+  /** Entry kind; defaults to "file". Directory entries ("dir" | "tree") are used for bare-repo detection and skipped during file reads. */
+  type?: "file" | "blob" | "dir" | "tree"
+}
+
+export type FileTreeReadResult =
+  | string
+  | Uint8Array
+  | { state: "read"; content: string | Uint8Array }
+  | { state: "rate-limited" }
+  | { state: "failed" }
+  | null
+  | undefined
+
+export type FileTreeReader = (
+  entry: FileTreeEntry
+) => Promise<FileTreeReadResult> | FileTreeReadResult
+
+export interface FileTreeScanSummary {
+  filesScanned: number
+  patternsMatched: number
+  dependenciesChecked: number
+  /** Paths whose contents were actually scanned. */
+  scannedFiles: string[]
+  /**
+   * Files in the tree that were not content-scanned, with the reason.
+   * List is capped (see MAX_SKIPPED_FILES_LISTED); `skippedCount` is the
+   * true total.
+   */
+  skippedFiles: SkippedFile[]
+  skippedCount: number
+  /** True when the caller's tree listing was partial/truncated. */
+  treeTruncated: boolean
+  /** How the tree's contents were read (which also reflects the budget applied). */
+  readMode: ScanReadMode
+  /** Why a preferred whole-snapshot read was not used, when applicable. */
+  readFallbackReason?: "too-large" | "unavailable" | "unreadable"
+  /** Whether every file the scan selected was actually read. */
+  complete: boolean
+  /** Why coverage fell short, when `complete` is false. */
+  incompleteReason?: "rate-limit" | "fetch-errors"
+}
+
+export interface FileTreeScanResult extends RiskAssessment {
+  source: ScanSource
+  /** Optional immutable identifier (e.g. GitHub commit SHA). */
+  commitSha?: string
+  rawRiskScore: number
+  executedConfigFloor?: ExecutedConfigFloor
+  scanSummary: FileTreeScanSummary
+  findings: GitHubFinding[]
+  safeToClone: boolean
+  scannedAt: Date
+}
+
+export interface FileTreeScanOptions {
+  signatures: SignatureDatabase
+  osvFeed?: OsvMaliciousFeed
+  /** Target metadata included in the result (defaults to `{ kind: "tree", label: "file-tree" }`). */
+  source?: ScanSource
+  /** Optional immutable identifier (e.g. GitHub commit SHA). */
+  commitSha?: string
+  /**
+   * Budget strategy:
+   * - `"snapshot"` (default): byte budgets (16 MB source, 4 MB / 2,000 configs, 2,000 fonts / 8 MB suspect fonts)
+   * - `"per-file"`: request-count caps (200 source files, 25 configs, 10 fonts)
+   */
+  budgetMode?: "snapshot" | "per-file"
+  /** Reader label recorded in `scanSummary.readMode` (defaults to `"tree"`). */
+  readMode?: ScanReadMode
+  /** Why a preferred reader was not used (e.g. GitHub tarball fallback). */
+  readFallbackReason?: "too-large" | "unavailable" | "unreadable"
+  /** True when the input tree listing was truncated. */
+  treeTruncated?: boolean
+  /**
+   * When true (default for `scanFileTree`), makes zero network requests
+   * (skips npm weekly-download typosquat lookups; curated and OSV lists still
+   * run locally). `scanGitHubRepo` passes `false`.
+   */
+  offline?: boolean
+  /** Max concurrent `readFile` calls per queue generation (default 12). */
+  concurrency?: number
+  /**
+   * Paths already excluded as over-budget by a streaming archive pre-filter
+   * (e.g. suspect fonts past the 8 MB snapshot cap in GitHub tarball mode).
+   */
+  preSkippedOverLimit?: ReadonlySet<string>
+  /**
+   * Optional adapter-supplied findings (e.g. GitHub push-history signals)
+   * merged before scoring and factor aggregation.
+   */
+  extraFindings?: GitHubFinding[] | Promise<GitHubFinding[]>
+  /**
+   * Optional map of symlink paths inside the tree to their resolved in-tree
+   * relative target (or `null` when the link points outside the tree). Used
+   * to resolve `core.hooksPath`, `[include]`, and command targets safely
+   * without following symlinks on disk.
+   */
+  symlinks?: ReadonlyMap<string, string | null>
+}
+
 export interface GitHubScanResult extends RiskAssessment {
   repo: GitHubRepoInfo
   /**
