@@ -6,6 +6,7 @@ import {
   getExecutedConfigFloor,
   getRiskLevel,
   getSeverityWeight,
+  isExecutedConfig,
 } from "../src/utils/risk-calculator"
 import type { GitHubFinding } from "../src/types/index"
 
@@ -238,5 +239,27 @@ describe("the verdict floor for configs a tool executes", () => {
     ).toBe("low")
     expect(getExecutedConfigFloor(0.4, "medium", [inFile(padding, ".envrc")])).toBeNull()
     expect(getExecutedConfigFloor(0.15, "low", [inFile(padding, "src/app.js")])).toBeNull()
+  })
+
+  it("matches root-only npm 12 extensions under given projectRoots without widening nested paths", () => {
+    expect(isExecutedConfig("proj/.npm-extension.mjs")).toBe(false)
+    expect(isExecutedConfig("proj/.npm-extension.mjs", ["proj"])).toBe(true)
+    expect(isExecutedConfig("proj/.npm-extension.cjs", ["./proj/"])).toBe(true)
+    expect(isExecutedConfig("proj/packages/app/.npm-extension.cjs", ["proj"])).toBe(false)
+    expect(isExecutedConfig("proj2/.npm-extension.mjs", ["proj"])).toBe(false)
+    expect(isExecutedConfig(".npm-extension.mjs", ["proj"])).toBe(true)
+    expect(isExecutedConfig("proj/.npm-extension.mjs", ["../proj", "/proj", ""])).toBe(false)
+
+    // Case- and Win32-insensitive matching is opt-in for archive adapters.
+    expect(isExecutedConfig("proj/.npm-extension.mjs", ["Proj"])).toBe(false)
+    expect(isExecutedConfig("proj/.npm-extension.mjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("proj/.NPM-EXTENSION.MJS", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("proj/.npm-extension.mjs.", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("./Proj/.npm-extension.mjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("Proj\\.npm-extension.mjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("proj./.npm-extension.mjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("proj /.npm-extension.cjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
+    expect(isExecutedConfig("a\\b/.npm-extension.mjs", ["a\\b"], { preserveExactPaths: true })).toBe(true)
+    expect(isExecutedConfig("a/b/.npm-extension.mjs", ["a\\b"], { preserveExactPaths: true })).toBe(false)
   })
 })

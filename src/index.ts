@@ -52,13 +52,16 @@ export { RISK_THRESHOLDS, DEFAULT_DISCLAIMER } from "./types/index.js"
 export {
   scanFileTree,
   planTreeSelection,
+  isConfigFile,
   hasFontScriptText,
   extractGitConfigHooksPaths,
   extractGitConfigCommandTargets,
   extractGitConfigIncludes,
   extractGitFileTarget,
 } from "./tree/file-tree-scanner.js"
-export type { PlannedTreeSelection } from "./tree/file-tree-scanner.js"
+export type { PlannedTreeSelection, PlanTreeSelectionOptions } from "./tree/file-tree-scanner.js"
+export { createProjectRootIndex } from "./utils/project-roots.js"
+export type { ProjectRootIndex, ProjectRootMatchOptions } from "./utils/project-roots.js"
 export {
   canonicalizePathSegment,
   canonicalizeRelPath,
@@ -95,6 +98,7 @@ export {
   getRiskLevel,
   getExecutedConfigFloor,
   isExecutedConfig,
+  isExecutedConfigWithIndex,
 } from "./utils/risk-calculator.js"
 export type { SignalContribution } from "./utils/risk-calculator.js"
 export {

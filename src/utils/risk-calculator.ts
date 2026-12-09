@@ -1,6 +1,18 @@
 import type { GitHubFinding, RiskLevel } from "../types/index.js"
 import { RISK_THRESHOLDS } from "../types/index.js"
-import { isGitCommonDirFilePath, isGitConfigFilePath, isGitHookFilePath } from "./git-paths.js"
+import {
+  canonicalizeRelPath,
+  isGitCommonDirFilePath,
+  isGitConfigFilePath,
+  isGitHookFilePath,
+} from "./git-paths.js"
+import {
+  createProjectRootIndex,
+  matchesAtProjectRoot,
+  normalizePathForIndex,
+  type ProjectRootIndex,
+  type ProjectRootMatchOptions,
+} from "./project-roots.js"
 
 export function getSeverityWeight(severity: GitHubFinding["severity"]): number {
   const weights: Record<GitHubFinding["severity"], number> = {
@@ -112,13 +124,39 @@ export function getRiskLevel(
 const EXECUTED_CONFIG =
   /(?:^|\/)[\w.-]*\.config\.[cm]?[jt]s$|(?:^|\/)\.(?:eslintrc|babelrc|prettierrc|stylelintrc|mocharc)\.[cm]?js$|^\.npm-extension\.[mc]js$|(?:^|\/)\.envrc$|(?:^|\/)\.claude\/settings(?:\.local)?\.json$|(?:^|\/)(?:\.mcp\.json|\.(?:cursor|amazonq|gemini|windsurf|roo|kiro|vscode)\/(?:mcp|mcp_config)\.json|\.gemini\/settings\.json)$|(?:^|\/)\.(?:githooks|husky)\/[\w-]+$/
 
-export function isExecutedConfig(path: string): boolean {
-  return (
-    EXECUTED_CONFIG.test(path) ||
-    isGitConfigFilePath(path) ||
-    isGitCommonDirFilePath(path) ||
-    isGitHookFilePath(path)
-  )
+export function isExecutedConfigWithIndex(
+  path: string,
+  index: ProjectRootIndex
+): boolean {
+  const norm = normalizePathForIndex(path, index)
+  if (
+    matchesAtProjectRoot(norm, EXECUTED_CONFIG, index) ||
+    isGitConfigFilePath(norm) ||
+    isGitCommonDirFilePath(norm) ||
+    isGitHookFilePath(norm)
+  ) {
+    return true
+  }
+  if (index.caseInsensitive) {
+    return matchesAtProjectRoot(canonicalizeRelPath(norm), EXECUTED_CONFIG, index)
+  }
+  return false
+}
+
+export function isExecutedConfig(
+  path: string,
+  projectRoots?: readonly string[],
+  options?: ProjectRootMatchOptions
+): boolean {
+  if ((!projectRoots || projectRoots.length === 0) && !options) {
+    return (
+      EXECUTED_CONFIG.test(path) ||
+      isGitConfigFilePath(path) ||
+      isGitCommonDirFilePath(path) ||
+      isGitHookFilePath(path)
+    )
+  }
+  return isExecutedConfigWithIndex(path, createProjectRootIndex(projectRoots, options))
 }
 
 /**

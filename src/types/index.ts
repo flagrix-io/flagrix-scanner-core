@@ -251,6 +251,14 @@ export interface FileTreeScanOptions {
    * without following symlinks on disk.
    */
   symlinks?: ReadonlyMap<string, string | null>
+  /**
+   * Optional subfolder paths (using `/` separators) where root-only checks
+   * also apply (`.npm-extension.{mjs,cjs}`, root `package.json` scripts run by
+   * git hooks, `.github/` configs, read priority, root `.git` redirects, and
+   * `isExecutedConfig`). Entry paths keep their real locations so relative
+   * `../` references still resolve. The top of the tree still counts as a root.
+   */
+  projectRoots?: readonly string[]
 }
 
 export interface GitHubScanResult extends RiskAssessment {

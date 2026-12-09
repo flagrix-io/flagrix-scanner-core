@@ -1,5 +1,6 @@
 import type { GitHubFinding, YaraRule } from "../types/index.js"
 import { collectEvidence } from "../utils/evidence.js"
+import { canonicalizePathSegment } from "../utils/git-paths.js"
 import { maskComments } from "../utils/mask.js"
 
 // Test file patterns — skip or reduce severity for these paths
@@ -486,10 +487,16 @@ export function applyYaraRules(
   content: string,
   rules: YaraRule[],
   filePath: string,
-  scopePath = filePath
+  scopePath = filePath,
+  matchFilePath?: string
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   const isTest = isTestFile(scopePath)
+  const rawBaseName = filePath.split("/").pop() ?? filePath
+  const canonicalMatchBaseName =
+    matchFilePath !== undefined
+      ? canonicalizePathSegment(matchFilePath.split("/").pop() ?? matchFilePath)
+      : null
   // Masked once per file, and only if a rule in this set is reached.
   const commentMaskable = JS_TS_SCOPE.test(scopePath)
   let codeOnly: string | null = null
@@ -515,12 +522,14 @@ export function applyYaraRules(
       }
       // Name gates read the real path: scopePath says how to *read* a file
       // (an HTML template or a Dockerfile scanned as script), not what it is.
-      if (
-        rule.fileNames &&
-        rule.fileNames.length > 0 &&
-        !rule.fileNames.includes(filePath.split("/").pop() ?? filePath)
-      ) {
-        continue
+      // Archive scans pass a canonical `matchFilePath` so `PACKAGE.JSON` still
+      // matches `fileNames: ["package.json"]` while findings report `filePath`.
+      if (rule.fileNames && rule.fileNames.length > 0) {
+        const nameMatched =
+          canonicalMatchBaseName !== null
+            ? rule.fileNames.some((name) => canonicalizePathSegment(name) === canonicalMatchBaseName)
+            : rule.fileNames.includes(rawBaseName)
+        if (!nameMatched) continue
       }
 
       const regex = new RegExp(

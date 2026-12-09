@@ -22,11 +22,18 @@ export const GIT_HOOK_NAMES = [
 export const GIT_HOOK_NAME_CI = new RegExp(`^(?:${GIT_HOOK_NAMES.join("|")})$`, "i")
 
 /**
- * Canonicalize a single path segment for case-insensitive and Win32
- * trailing-dot/space matching (e.g. `.GIT.` -> `.git`, `Config ` -> `config`).
+ * Canonicalize a single path segment for NFC Unicode, case-insensitive, and
+ * Win32 trailing-dot/space matching (e.g. `.GIT.` -> `.git`, `Config ` -> `config`).
  */
 export function canonicalizePathSegment(segment: string): string {
-  return segment.toLowerCase().replace(/[. ]+$/g, "")
+  const nfc = segment.normalize("NFC")
+  let end = nfc.length
+  while (end > 0) {
+    const code = nfc.charCodeAt(end - 1)
+    if (code === 0x2e || code === 0x20) end--
+    else break
+  }
+  return (end === nfc.length ? nfc : nfc.slice(0, end)).toLowerCase()
 }
 
 /**

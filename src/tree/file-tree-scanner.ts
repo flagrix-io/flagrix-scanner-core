@@ -32,7 +32,7 @@ import {
   calculateSignalContributions,
   getExecutedConfigFloor,
   getRiskLevel,
-  isExecutedConfig,
+  isExecutedConfigWithIndex,
 } from "../utils/risk-calculator.js"
 import {
   canonicalizePathSegment,
@@ -44,6 +44,18 @@ import {
   isGitFilePath,
   isGitHookFilePath,
 } from "../utils/git-paths.js"
+import {
+  createProjectRootIndex,
+  EMPTY_PROJECT_ROOT_INDEX,
+  enclosingProjectRoot,
+  isDirectChildOfProjectRoot,
+  matchesAtProjectRoot,
+  normalizePathForIndex,
+  packageJsonProjectRoot,
+  relativePathUnderRoots,
+  type ProjectRootIndex,
+  type ProjectRootMatchOptions,
+} from "../utils/project-roots.js"
 import {
   applyYaraRules,
   detectKeyboardCapture,
@@ -63,6 +75,7 @@ const PRIORITY_FILES = [
   ".yarnrc",
   "Makefile",
 ]
+const PRIORITY_FILES_LOWER = PRIORITY_FILES.map((name) => name.toLowerCase())
 
 const SCANNABLE_EXTENSIONS = [
   ".js",
@@ -151,6 +164,9 @@ const CONFIG_FILE_PATTERNS: RegExp[] = [
   /^\.github\/copilot-instructions\.md$/,
   /^\.github\/(?:instructions|prompts)\/[^/]+\.md$/,
 ]
+const CONFIG_FILE_PATTERNS_CI: RegExp[] = CONFIG_FILE_PATTERNS.map(
+  (pattern) => new RegExp(pattern.source, pattern.flags.includes("i") ? pattern.flags : `${pattern.flags}i`)
+)
 
 /**
  * Rule scope for configs whose file name, not its extension, says what it is.
@@ -166,16 +182,27 @@ const CONFIG_FILE_PATTERNS: RegExp[] = [
 function configRuleScope(
   path: string,
   gitHook = isGitHookFilePath(path),
-  gitConfig = isGitConfigFilePath(path)
+  gitConfig = isGitConfigFilePath(path),
+  projectRoots: ProjectRootIndex = EMPTY_PROJECT_ROOT_INDEX
 ): string {
-  if (gitHook) return `${path}.githook.sh`
-  if (gitConfig) return `${path}.gitconfig.ini`
-  if (ENVRC_FILE.test(path)) return `${path}.envrc.sh`
-  if (CLAUDE_SETTINGS_FILE.test(path)) return `${path}.claude-settings.json`
-  if (INSTRUCTION_CONFIG.test(path)) return `${path}.agent-instructions.md`
-  if (CONTAINER_BUILD_FILE.test(path)) return `${path}.dockerfile.sh`
-  if (COMPOSE_FILE.test(path)) return `${path}.compose.yml`
-  return path
+  const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(path) : path
+  const scoped = relativePathUnderRoots(matchPath, projectRoots)
+  if (gitHook) return `${scoped}.githook.sh`
+  if (gitConfig) return `${scoped}.gitconfig.ini`
+  if (ENVRC_FILE.test(matchPath)) return `${scoped}.envrc.sh`
+  if (CLAUDE_SETTINGS_FILE.test(matchPath)) return `${scoped}.claude-settings.json`
+  if (
+    matchesAtProjectRoot(
+      matchPath,
+      projectRoots.caseInsensitive ? INSTRUCTION_CONFIG_CI : INSTRUCTION_CONFIG,
+      projectRoots
+    )
+  ) {
+    return `${scoped}.agent-instructions.md`
+  }
+  if (CONTAINER_BUILD_FILE.test(matchPath)) return `${scoped}.dockerfile.sh`
+  if (COMPOSE_FILE.test(matchPath)) return `${scoped}.compose.yml`
+  return scoped
 }
 
 /**
@@ -185,6 +212,7 @@ function configRuleScope(
  */
 const INSTRUCTION_CONFIG =
   /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$|(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$|(?:^|\/)\.(?:cursor|windsurf)\/rules\/|(?:^|\/)\.claude\/(?:commands|agents|skills)\/|^\.github\/(?:copilot-instructions\.md$|(?:instructions|prompts)\/)/
+const INSTRUCTION_CONFIG_CI = new RegExp(INSTRUCTION_CONFIG.source, "i")
 const README_CONFIG = /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i
 
 /**
@@ -203,9 +231,21 @@ function sortByPriority<T extends { path: string }>(
 }
 
 /** 0 = executed by a tool, 1 = instructions an agent obeys, 2 = docs. */
-function configPriority(path: string): number {
-  if (README_CONFIG.test(path)) return 2
-  if (INSTRUCTION_CONFIG.test(path)) return 1
+function configPriority(
+  path: string,
+  projectRoots: ProjectRootIndex = EMPTY_PROJECT_ROOT_INDEX
+): number {
+  const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(path) : path
+  if (README_CONFIG.test(matchPath)) return 2
+  if (
+    matchesAtProjectRoot(
+      matchPath,
+      projectRoots.caseInsensitive ? INSTRUCTION_CONFIG_CI : INSTRUCTION_CONFIG,
+      projectRoots
+    )
+  ) {
+    return 1
+  }
   return 0
 }
 
@@ -232,14 +272,34 @@ export function latin1(bytes: Uint8Array): string {
   return out
 }
 
-export function isConfigFile(path: string): boolean {
-  return (
-    isGitHookFilePath(path) ||
-    isGitConfigFilePath(path) ||
-    isGitCommonDirFilePath(path) ||
-    isGitFilePath(path) ||
-    CONFIG_FILE_PATTERNS.some((pattern) => pattern.test(path))
-  )
+function isConfigFileNormalized(path: string, roots: ProjectRootIndex): boolean {
+  const norm = normalizePathForIndex(path, roots)
+  if (
+    isGitHookFilePath(norm) ||
+    isGitConfigFilePath(norm) ||
+    isGitCommonDirFilePath(norm) ||
+    isGitFilePath(norm) ||
+    CONFIG_FILE_PATTERNS.some((pattern) => matchesAtProjectRoot(norm, pattern, roots))
+  ) {
+    return true
+  }
+  if (roots.caseInsensitive) {
+    const canon = canonicalizeRelPath(norm)
+    return CONFIG_FILE_PATTERNS_CI.some((pattern) => matchesAtProjectRoot(canon, pattern, roots))
+  }
+  return false
+}
+
+export function isConfigFile(
+  path: string,
+  projectRoots?: readonly string[],
+  options?: ProjectRootMatchOptions
+): boolean {
+  const index =
+    (projectRoots && projectRoots.length > 0) || options
+      ? createProjectRootIndex(projectRoots, options)
+      : EMPTY_PROJECT_ROOT_INDEX
+  return isConfigFileNormalized(path, index)
 }
 
 /**
@@ -327,8 +387,16 @@ const MAX_COMMAND_TARGETS = 10
 // not on the cloner's machine, so their steps are not followed as host
 // commands. A devcontainer is not in here: initializeCommand runs on the host.
 const CI_WORKFLOW = /^\.github\/workflows\//
-function runsOffHost(path: string): boolean {
-  return CI_WORKFLOW.test(path) || CONTAINER_BUILD_FILE.test(path) || COMPOSE_FILE.test(path)
+function runsOffHost(
+  path: string,
+  projectRoots: ProjectRootIndex = EMPTY_PROJECT_ROOT_INDEX
+): boolean {
+  const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(path) : path
+  return (
+    matchesAtProjectRoot(matchPath, CI_WORKFLOW, projectRoots) ||
+    CONTAINER_BUILD_FILE.test(matchPath) ||
+    COMPOSE_FILE.test(matchPath)
+  )
 }
 const RUNTIME_INVOCATION =
   /\b(?:node|nodejs|bun|deno\s+run|tsx|ts-node)((?:\s+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)\s+\\?["']?([^\s"'`&|;<>()]+)/g
@@ -341,12 +409,24 @@ const RUNTIME_ARGS_FORM =
 const DIRECT_LOCAL_SCRIPT_CMD =
   /"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)[^\s"'`&|;<>()]+)"/g
 const SHELL_RELATIVE_SCRIPT =
-  /(?:^|[\n;&|]\s*)(?:(?:source|\.)\s+)?\\?["']?(\.\/[^\s"'`&|;<>()]+)["']?/g
+  /(?:^|[\n;&|])[ \t]*(?:(?:source|\.)[ \t]+)?\\?["']?(\.\/[^\s"'`&|;<>()]+)["']?/g
 // Variables that name the folder a config runs from (VS Code, Claude Code).
 const PROJECT_DIR_VARIABLE =
   /\\?["']?\$\{?(?:CLAUDE_PROJECT_DIR|workspaceFolder|workspaceRoot|localWorkspaceFolder|containerWorkspaceFolder)\}?\\?["']?(?=\/)/g
 // Configs inside these dot-dirs run from the folder that holds the dot-dir.
 const DOT_DIR_CONFIG = /^(?:(.*)\/)?\.(?:vscode|claude|cursor|amazonq|gemini|windsurf|roo|kiro|github|devcontainer)\//
+const DOT_CONFIG_DIRS = new Set([
+  ".vscode",
+  ".claude",
+  ".cursor",
+  ".amazonq",
+  ".gemini",
+  ".windsurf",
+  ".roo",
+  ".kiro",
+  ".github",
+  ".devcontainer",
+])
 const GIT_ROOT_DIR_CONFIG = /^(?:(.*)\/)?\.(?:git\/(?:hooks\/|config$)|githooks\/|husky\/)/
 
 function stripShellCommentLines(content: string): string {
@@ -368,6 +448,57 @@ function firstScriptArg(rawArgs: string, runtime: string): string | null {
   return null
 }
 
+function defaultConfigBaseDir(configPath: string, caseInsensitive = false): string {
+  if (caseInsensitive) {
+    const segs = configPath.split("/")
+    for (let i = segs.length - 2; i >= 0; i--) {
+      if (DOT_CONFIG_DIRS.has(canonicalizePathSegment(segs[i]!))) {
+        return segs.slice(0, i).join("/")
+      }
+    }
+    return configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
+  }
+  const dotDir = configPath.match(DOT_DIR_CONFIG)
+  if (dotDir) return dotDir[1] ?? ""
+  return configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
+}
+
+function extractRawCommandTargets(
+  content: string,
+  configPath: string,
+  fromRoot: boolean
+): string[] {
+  const isShellLike =
+    fromRoot ||
+    isGitConfigFilePath(configPath) ||
+    ENVRC_FILE.test(configPath) ||
+    /\.sh$/i.test(configPath)
+  const cleaned = isShellLike ? stripShellCommentLines(content) : content
+  const text = cleaned.replace(PROJECT_DIR_VARIABLE, ".")
+  const rawTargets: string[] = []
+  for (const match of text.matchAll(RUNTIME_INVOCATION)) {
+    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+    rawTargets.push(match[2]!)
+  }
+  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
+    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+    rawTargets.push(match[2]!)
+  }
+  for (const match of text.matchAll(RUNTIME_ARGS_FORM)) {
+    const arg = firstScriptArg(match[2]!, match[1]!)
+    if (arg) rawTargets.push(arg)
+  }
+  for (const match of text.matchAll(DIRECT_LOCAL_SCRIPT_CMD)) {
+    rawTargets.push(match[1]!)
+  }
+  if (isShellLike) {
+    for (const match of text.matchAll(SHELL_RELATIVE_SCRIPT)) {
+      rawTargets.push(match[1]!)
+    }
+  }
+  return rawTargets
+}
+
 /**
  * Repo paths that a config file or hook runs with node/bun/deno/tsx, a shell/
  * script interpreter, or a direct `./...` local-script invocation. Git runs
@@ -380,7 +511,6 @@ export function extractCommandTargets(
   fromRoot = isGitHookFilePath(configPath),
   explicitBase?: string
 ): string[] {
-  const dotDir = configPath.match(DOT_DIR_CONFIG)
   const gitRootDir = fromRoot ? configPath.match(GIT_ROOT_DIR_CONFIG) : null
   const base =
     explicitBase !== undefined
@@ -391,40 +521,11 @@ export function extractCommandTargets(
             : (isGitConfigFilePath(configPath) || isGitHookFilePath(configPath)
                 ? gitConfigRepoRoot(configPath)
                 : ""))
-        : dotDir
-          ? (dotDir[1] ?? "")
-          : configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
-  const isShellLike =
-    fromRoot ||
-    isGitConfigFilePath(configPath) ||
-    ENVRC_FILE.test(configPath) ||
-    /\.sh$/i.test(configPath)
-  const cleaned = isShellLike ? stripShellCommentLines(content) : content
-  const text = cleaned.replace(PROJECT_DIR_VARIABLE, ".")
+        : defaultConfigBaseDir(configPath)
   const targets = new Set<string>()
-  const addTarget = (raw: string) => {
+  for (const raw of extractRawCommandTargets(content, configPath, fromRoot)) {
     const path = resolveRepoPath(base, raw)
     if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
-  }
-  for (const match of text.matchAll(RUNTIME_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
-    addTarget(match[2]!)
-  }
-  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
-    addTarget(match[2]!)
-  }
-  for (const match of text.matchAll(RUNTIME_ARGS_FORM)) {
-    const arg = firstScriptArg(match[2]!, match[1]!)
-    if (arg) addTarget(arg)
-  }
-  for (const match of text.matchAll(DIRECT_LOCAL_SCRIPT_CMD)) {
-    addTarget(match[1]!)
-  }
-  if (isShellLike) {
-    for (const match of text.matchAll(SHELL_RELATIVE_SCRIPT)) {
-      addTarget(match[1]!)
-    }
   }
   return [...targets]
 }
@@ -1119,10 +1220,15 @@ const GENERATED_OR_VENDORED =
 const SUPPORTING_SOURCE = /(?:^|\/)(?:__mocks__|mocks?|examples?|samples?|demos?)\//i
 
 /** 0 = runs on install/build, 1 = ordinary source, 2 = tests and samples, 3 = artifacts. */
-function sourcePriority(path: string): number {
-  if (GENERATED_OR_VENDORED.test(path)) return 3
-  if (isTestFile(path) || SUPPORTING_SOURCE.test(path)) return 2
-  if (RUNS_ON_INSTALL_OR_BUILD.test(path)) return 0
+function sourcePriority(
+  path: string,
+  projectRoots: ProjectRootIndex = EMPTY_PROJECT_ROOT_INDEX
+): number {
+  const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(path) : path
+  const rel = relativePathUnderRoots(matchPath, projectRoots)
+  if (GENERATED_OR_VENDORED.test(rel)) return 3
+  if (isTestFile(rel) || SUPPORTING_SOURCE.test(rel)) return 2
+  if (matchesAtProjectRoot(matchPath, RUNS_ON_INSTALL_OR_BUILD, projectRoots)) return 0
   return 1
 }
 
@@ -1260,6 +1366,18 @@ export interface PlannedTreeSelection {
   overLimit: FileTreeEntry[]
 }
 
+export interface PlanTreeSelectionOptions {
+  /** Keep literal backslashes and leading `./` as in POSIX local/GitHub paths. */
+  preserveExactPaths?: boolean
+  /** Subfolder paths inside the tree that also count as project roots. */
+  projectRoots?: readonly string[]
+  /**
+   * Match `projectRoots` ignoring case and Windows trailing dots/spaces (for
+   * archives, where `Proj/` and `proj/` unpack into one folder).
+   */
+  caseInsensitiveRoots?: boolean
+}
+
 /** The longest prefix of `items` whose sizes fit in `budget` bytes. */
 function bytePrefix<T extends { size?: number }>(
   items: readonly T[],
@@ -1280,10 +1398,12 @@ function bytePrefix<T extends { size?: number }>(
 
 interface PartitionedTree {
   blobs: NormalizedTreeEntry[]
+  projectRoots: ProjectRootIndex
   configCandidates: NormalizedTreeEntry[]
   fontCandidates: NormalizedTreeEntry[]
   sourceBlobs: NormalizedTreeEntry[]
   hookNamedByDir: Map<string, NormalizedTreeEntry[]>
+  conventionalHooksByDir: Map<string, NormalizedTreeEntry[]>
   bareGitConfigPaths: Set<string>
   bareGitHookPaths: Set<string>
   initialSkips: Array<{ path: string; reason: SkipReason }>
@@ -1291,9 +1411,15 @@ interface PartitionedTree {
 
 function partitionTree(
   entries: readonly FileTreeEntry[],
-  preserveExactPaths = false
+  preserveExactPaths = false,
+  rawProjectRoots?: readonly string[],
+  caseInsensitiveRoots = false
 ): PartitionedTree {
   const blobs = normalizeTreeEntries(entries, preserveExactPaths)
+  const projectRoots = createProjectRootIndex(rawProjectRoots, {
+    preserveExactPaths,
+    caseInsensitiveRoots,
+  })
   const bareGitDirs = findBareGitDirs(entries, blobs)
   const bareGitConfigPaths = new Set<string>()
   const bareGitHookPaths = new Set<string>()
@@ -1321,14 +1447,19 @@ function partitionTree(
   const fontCandidates: NormalizedTreeEntry[] = []
   const sourceBlobs: NormalizedTreeEntry[] = []
   const initialSkips: Array<{ path: string; reason: SkipReason }> = []
+  const priorityNames = projectRoots.caseInsensitive ? PRIORITY_FILES_LOWER : PRIORITY_FILES
 
   for (const item of blobs) {
+    const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(item.path) : item.path
     // A source extension wins over a config pattern: `Dockerfile.ts` is a
     // script to scan with the full detectors, not a container build.
+    const hasScannableExt = SCANNABLE_EXTENSIONS.some((ext) => matchPath.endsWith(ext))
     const config =
-      (isConfigFile(item.path) || bareGitConfigPaths.has(item.path) || bareGitHookPaths.has(item.path)) &&
-      !SCANNABLE_EXTENSIONS.some((ext) => item.path.endsWith(ext))
-    const font = !config && isFontFile(item.path)
+      (isConfigFileNormalized(item.path, projectRoots) ||
+        bareGitConfigPaths.has(item.path) ||
+        bareGitHookPaths.has(item.path)) &&
+      !hasScannableExt
+    const font = !config && isFontFile(matchPath)
     if (config || font) {
       const sizeLimit = font ? MAX_FONT_BYTES : MAX_FILE_SIZE_BYTES
       if (item.size !== undefined && item.size > sizeLimit) {
@@ -1341,8 +1472,7 @@ function partitionTree(
       continue
     }
     const eligible =
-      PRIORITY_FILES.some((pf) => item.path.endsWith(pf)) ||
-      SCANNABLE_EXTENSIONS.some((ext) => item.path.endsWith(ext))
+      priorityNames.some((pf) => matchPath.endsWith(pf)) || hasScannableExt
     if (!eligible) {
       initialSkips.push({ path: item.path, reason: "unsupported-type" })
     } else if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) {
@@ -1352,36 +1482,55 @@ function partitionTree(
     }
   }
 
-  sortByPriority(sourceBlobs, sourcePriority)
+  sortByPriority(sourceBlobs, (path) => sourcePriority(path, projectRoots))
   // Spend the config budget on the configs a tool executes before the ones
   // it merely reads (configPriority), so widening the set never costs
   // coverage of the auto-run files. Tree order is kept inside each tier.
-  sortByPriority(configCandidates, configPriority)
+  sortByPriority(configCandidates, (path) => configPriority(path, projectRoots))
 
   // Files named like a git hook outside the conventional folders, by folder.
   // One becomes a hook when a package.json script, `.git/config`, or gitfile
   // points `core.hooksPath` / `gitdir` at its folder, known once read.
+  // Hooks already in conventional folders are indexed separately so an explicit
+  // `core.hooksPath` pointing at them still records the activating repo root.
   const hookNamedByDir = new Map<string, NormalizedTreeEntry[]>()
+  const conventionalHooksByDir = new Map<string, NormalizedTreeEntry[]>()
+  const pushToBucket = (
+    map: Map<string, NormalizedTreeEntry[]>,
+    key: string,
+    item: NormalizedTreeEntry
+  ) => {
+    let list = map.get(key)
+    if (!list) {
+      list = []
+      map.set(key, list)
+    }
+    list.push(item)
+  }
   for (const item of blobs) {
-    if (isConfigFile(item.path) || bareGitHookPaths.has(item.path)) continue
     const slash = item.path.lastIndexOf("/")
     const leaf = slash === -1 ? item.path : item.path.slice(slash + 1)
     if (!GIT_HOOK_NAME.test(canonicalizePathSegment(leaf))) continue
     if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
     const dir = slash === -1 ? "" : item.path.slice(0, slash)
-    hookNamedByDir.set(dir, [...(hookNamedByDir.get(dir) ?? []), item])
+    const isConventional =
+      isConfigFileNormalized(item.path, projectRoots) || bareGitHookPaths.has(item.path)
+    const bucket = isConventional ? conventionalHooksByDir : hookNamedByDir
+    pushToBucket(bucket, dir, item)
     const canonDir = canonicalizeRelPath(dir)
     if (canonDir !== dir) {
-      hookNamedByDir.set(canonDir, [...(hookNamedByDir.get(canonDir) ?? []), item])
+      pushToBucket(bucket, canonDir, item)
     }
   }
 
   return {
     blobs,
+    projectRoots,
     configCandidates,
     fontCandidates,
     sourceBlobs,
     hookNamedByDir,
+    conventionalHooksByDir,
     bareGitConfigPaths,
     bareGitHookPaths,
     initialSkips,
@@ -1418,13 +1567,50 @@ function selectPartition(partition: PartitionedTree, snapshot: boolean) {
 export function planTreeSelection(
   entries: readonly FileTreeEntry[],
   budgetMode: "snapshot" | "per-file" = "snapshot",
-  preserveExactPaths = false
+  optionsOrPreserveExactPaths: boolean | PlanTreeSelectionOptions = false
 ): PlannedTreeSelection {
-  const partition = partitionTree(entries, preserveExactPaths)
+  const preserveExactPaths =
+    typeof optionsOrPreserveExactPaths === "boolean"
+      ? optionsOrPreserveExactPaths
+      : optionsOrPreserveExactPaths.preserveExactPaths ?? false
+  const projectRoots =
+    typeof optionsOrPreserveExactPaths === "boolean"
+      ? undefined
+      : optionsOrPreserveExactPaths.projectRoots
+  const caseInsensitiveRoots =
+    typeof optionsOrPreserveExactPaths === "boolean"
+      ? false
+      : optionsOrPreserveExactPaths.caseInsensitiveRoots ?? false
+  const partition = partitionTree(
+    entries,
+    preserveExactPaths,
+    projectRoots,
+    caseInsensitiveRoots
+  )
   const selected = selectPartition(partition, budgetMode === "snapshot")
-  const hookNamed = [...partition.hookNamedByDir.values()]
-    .flat()
-    .slice(0, MAX_HOOKS_PATH_FILES)
+  const selectedConfigs = new Set(selected.configs)
+  const seenHook = new Set<NormalizedTreeEntry>()
+  const hookNamed: NormalizedTreeEntry[] = []
+  // Include over-limit conventional hooks alongside non-conventional hook-named
+  // files so a streaming reader keeps them if `core.hooksPath` promotes them.
+  for (const items of partition.conventionalHooksByDir.values()) {
+    for (const item of items) {
+      if (selectedConfigs.has(item) || seenHook.has(item)) continue
+      seenHook.add(item)
+      hookNamed.push(item)
+      if (hookNamed.length >= MAX_HOOKS_PATH_FILES) break
+    }
+    if (hookNamed.length >= MAX_HOOKS_PATH_FILES) break
+  }
+  for (const items of partition.hookNamedByDir.values()) {
+    if (hookNamed.length >= MAX_HOOKS_PATH_FILES) break
+    for (const item of items) {
+      if (seenHook.has(item)) continue
+      seenHook.add(item)
+      hookNamed.push(item)
+      if (hookNamed.length >= MAX_HOOKS_PATH_FILES) break
+    }
+  }
   return {
     configs: selected.configs.map((item) => item.raw),
     fonts: selected.fonts.map((item) => item.raw),
@@ -1539,7 +1725,14 @@ export async function scanFileTree(
   // Linux/macOS) on both GitHub and local directory scans so `src\index.js`
   // never shadows `src/index.js`.
   const preserveExactPaths = source.kind === "github" || source.kind === "local"
-  const partition = partitionTree(entries, preserveExactPaths)
+  const partition = partitionTree(
+    entries,
+    preserveExactPaths,
+    options.projectRoots,
+    source.kind === "archive"
+  )
+  const projectRoots = partition.projectRoots
+  const isPathTest = (path: string) => isTestFile(relativePathUnderRoots(path, projectRoots))
   for (const item of partition.initialSkips) {
     skip(item.path, item.reason)
   }
@@ -1563,6 +1756,7 @@ export async function scanFileTree(
 
   const filesToScan = [...selected.configs, ...selected.fonts, ...selected.sources]
   const hookNamedByDir = partition.hookNamedByDir
+  const conventionalHooksByDir = partition.conventionalHooksByDir
   // Command targets discovered while reading configs join the queue later;
   // every blob is either queued or skipped, so a target is moved out of
   // the skipped list when it is queued.
@@ -1687,6 +1881,24 @@ export async function scanFileTree(
   // Hook files a package.json, `.git/config`, gitfile, or commondir
   // switched on, outside the folders `isGitHookFilePath` already covers.
   const hooksPathFiles = new Set<string>(partition.bareGitHookPaths)
+  // Remember which repo/project root activated each hooksPath hook so
+  // `npm run <script>` and relative script paths resolve against that root.
+  const hooksPathRoots = new Map<string, Set<string>>()
+  const shouldTrackHookOriginTargets = source.kind !== "github" || projectRoots.roots.length > 0
+  const recordHookOriginRoot = (hookPath: string, originRoot?: string): boolean => {
+    if (originRoot === undefined) return false
+    let roots = hooksPathRoots.get(hookPath)
+    if (!roots) {
+      roots = new Set<string>()
+      hooksPathRoots.set(hookPath, roots)
+    }
+    if (roots.has(originRoot)) return false
+    roots.add(originRoot)
+    return true
+  }
+  for (const bareHook of partition.bareGitHookPaths) {
+    recordHookOriginRoot(bareHook, gitConfigRepoRoot(bareHook))
+  }
   // Dynamic Git config files discovered via bare-repo detection, `.git` gitfiles,
   // `.git/commondir`, or `[include]` / `[includeIf]` directives, carrying their
   // logical repo root and include depth.
@@ -1700,17 +1912,37 @@ export async function scanFileTree(
   let gitConfigIncludeCount = 0
 
   const npmExtensionFiles = new Set<string>()
+  const npmExtensionWorkingDirs = new Map<string, Set<string>>()
+  const recordNpmExtensionWorkingDir = (extPath: string, workingDir: string) => {
+    let dirs = npmExtensionWorkingDirs.get(extPath)
+    if (!dirs) {
+      dirs = new Set<string>()
+      npmExtensionWorkingDirs.set(extPath, dirs)
+    }
+    dirs.add(workingDir)
+  }
   const isGitHook = (path: string) => isGitHookFilePath(path) || hooksPathFiles.has(path)
   const isGitConfig = (path: string) => isGitConfigFilePath(path) || dynamicGitConfigMeta.has(path)
   const isGitCommonDir = (path: string) =>
     isGitCommonDirFilePath(path) || dynamicGitCommonDirPaths.has(path)
   const isConfig = (path: string) =>
-    isConfigFile(path) || hooksPathFiles.has(path) || dynamicGitConfigMeta.has(path) || dynamicGitCommonDirPaths.has(path)
+    isConfigFileNormalized(path, projectRoots) ||
+    hooksPathFiles.has(path) ||
+    dynamicGitConfigMeta.has(path) ||
+    dynamicGitCommonDirPaths.has(path)
   const installHooks: InstallHook[] = []
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
   const gitHookScriptRefs: Array<{ sourceFile: string; scriptNames: string[] }> = []
-  const rootPackageScripts = new Map<string, string>()
+  interface RootPackageManifest {
+    manifestPath: string
+    dir: string
+    scripts: Map<string, string>
+  }
+  const rootPackageManifests = new Map<string, RootPackageManifest>()
+  const rootPackageManifestsByCanonical = new Map<string, RootPackageManifest[]>()
+  const MAX_SYMLINK_MANIFESTS = 20
+  const symlinkManifestAliases = new Map<string, Array<{ manifestPath: string; pkgRoot: string }>>()
   const mcpLocalScriptEntries: LocalScriptEntry[] = []
   const allowScriptsPolicies: AllowScriptsPolicy[] = []
   const suspiciousSpecDeps = new Set<string>()
@@ -1726,33 +1958,6 @@ export async function scanFileTree(
     skippedCount--
   }
 
-  const queueHooksFromDir = (dir: string, sourceFile?: string) => {
-    const sym = resolveSymlinkPath(dir)
-    if (sym.external) {
-      if (sourceFile) recordExternalSymlinkTarget(sourceFile, dir)
-      return
-    }
-    if (sym.depthExceeded && sourceFile) {
-      recordSymlinkDepthExceeded(sourceFile, dir)
-    }
-    const targetDir = sym.resolved
-    const items =
-      hookNamedByDir.get(targetDir) ??
-      hookNamedByDir.get(canonicalizeRelPath(targetDir)) ??
-      []
-    for (const item of items) {
-      if (hooksPathFiles.size >= MAX_HOOKS_PATH_FILES) break
-      if (queued.has(item.path)) {
-        hooksPathFiles.add(item.path)
-        continue
-      }
-      unskip(item.path)
-      queued.add(item.path)
-      hooksPathFiles.add(item.path)
-      filesToScan.push(item)
-    }
-  }
-
   const queueCommandTarget = (target: string, sourceFile?: string) => {
     if (commandTargets.size >= MAX_COMMAND_TARGETS) return
     const item = findBlob(target, sourceFile)
@@ -1762,6 +1967,102 @@ export async function scanFileTree(
     queued.add(item.path)
     commandTargets.add(item.path)
     filesToScan.push(item)
+  }
+
+  const mergeLocalScriptEntry = (
+    list: LocalScriptEntry[],
+    sourceFile: string,
+    invocations: readonly LocalScriptInvocation[]
+  ) => {
+    if (invocations.length === 0) return
+    let entry = list.find((item) => item.sourceFile === sourceFile)
+    if (!entry) {
+      entry = { sourceFile, targets: [], invocations: [] }
+      list.push(entry)
+    }
+    entry.invocations ??= []
+    for (const inv of invocations) {
+      if (!entry.targets.includes(inv.target)) entry.targets.push(inv.target)
+      const exists = entry.invocations.some(
+        (existing) => existing.target === inv.target && existing.workingDir === inv.workingDir
+      )
+      if (!exists) entry.invocations.push(inv)
+      if (inv.workingDir !== undefined) {
+        entry.workingDirs ??= []
+        if (!entry.workingDirs.includes(inv.workingDir)) entry.workingDirs.push(inv.workingDir)
+      }
+    }
+  }
+
+  const extractAndQueueHookTargetsForOrigin = (hookPath: string, originRoot: string) => {
+    if (!shouldTrackHookOriginTargets) return
+    const content = readContentByPath.get(hookPath)
+    if (content === undefined) return
+    const rawTargets = extractCommandTargets(content, hookPath, true, originRoot)
+    if (rawTargets.length === 0) return
+    const invocations: LocalScriptInvocation[] = []
+    const seenResolved = new Set<string>()
+    for (const target of rawTargets) {
+      const item = findBlob(target, hookPath)
+      const resolved = item ? item.path : target
+      if (!seenResolved.has(resolved)) {
+        seenResolved.add(resolved)
+        invocations.push({ target: resolved, workingDir: originRoot })
+      }
+      queueCommandTarget(target, hookPath)
+    }
+    if (!isPathTest(hookPath) && invocations.length > 0) {
+      mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
+    }
+  }
+
+  const queueHooksFromDir = (dir: string, sourceFile?: string, originRoot?: string) => {
+    const sym = resolveSymlinkPath(dir)
+    if (sym.external) {
+      if (sourceFile) recordExternalSymlinkTarget(sourceFile, dir)
+      return
+    }
+    if (sym.depthExceeded && sourceFile) {
+      recordSymlinkDepthExceeded(sourceFile, dir)
+    }
+    const targetDir = sym.resolved
+    const canonTargetDir = canonicalizeRelPath(targetDir)
+    const conventionalItems =
+      conventionalHooksByDir.get(targetDir) ??
+      conventionalHooksByDir.get(canonTargetDir) ??
+      []
+    for (const item of conventionalItems) {
+      const isNewOrigin = recordHookOriginRoot(item.path, originRoot)
+      if (isNewOrigin && originRoot !== undefined && readContentByPath.has(item.path)) {
+        extractAndQueueHookTargetsForOrigin(item.path, originRoot)
+      }
+      if (!queued.has(item.path) && hooksPathFiles.size < MAX_HOOKS_PATH_FILES) {
+        unskip(item.path)
+        queued.add(item.path)
+        hooksPathFiles.add(item.path)
+        filesToScan.push(item)
+      }
+    }
+    const items =
+      hookNamedByDir.get(targetDir) ??
+      hookNamedByDir.get(canonTargetDir) ??
+      []
+    for (const item of items) {
+      const alreadyHook = hooksPathFiles.has(item.path)
+      if (!alreadyHook && hooksPathFiles.size >= MAX_HOOKS_PATH_FILES) break
+      const isNewOrigin = recordHookOriginRoot(item.path, originRoot)
+      if (isNewOrigin && originRoot !== undefined && readContentByPath.has(item.path)) {
+        extractAndQueueHookTargetsForOrigin(item.path, originRoot)
+      }
+      if (queued.has(item.path)) {
+        hooksPathFiles.add(item.path)
+        continue
+      }
+      unskip(item.path)
+      queued.add(item.path)
+      hooksPathFiles.add(item.path)
+      filesToScan.push(item)
+    }
   }
 
   const queueGitDirMetadata = (gitDir: string, repoRoot: string, sourceFile: string) => {
@@ -1792,16 +2093,19 @@ export async function scanFileTree(
         filesToScan.push(commonDirItem)
       }
     }
-    queueHooksFromDir(`${gitDir}/hooks`, sourceFile)
+    queueHooksFromDir(`${gitDir}/hooks`, sourceFile, repoRoot)
   }
 
-  // Check for hidden files with suspicious names
-  const hiddenFiles = partition.blobs.filter(
-    (item) =>
-      item.path.startsWith(".") &&
-      !item.path.startsWith(".github") &&
-      !item.path.startsWith(".git")
-  )
+  // Dotfiles and dot-folders at the top of the tree or of a project root.
+  const hiddenFiles = partition.blobs.filter((item) => {
+    const rel = relativePathUnderRoots(item.path, projectRoots)
+    return (
+      (item.path.startsWith(".") &&
+        !item.path.startsWith(".github") &&
+        !item.path.startsWith(".git")) ||
+      (rel.startsWith(".") && !rel.startsWith(".github") && !rel.startsWith(".git"))
+    )
+  })
 
   for (const hidden of hiddenFiles) {
     const basename = hidden.path.split("/").pop() ?? hidden.path
@@ -1855,11 +2159,14 @@ export async function scanFileTree(
 
     const entries = parseGitConfigEntries(content)
     const prepared = prepareGitConfigForRules(content)
+    const scopedConfigPath = `${relativePathUnderRoots(configPath, projectRoots)}.gitconfig.ini`
+    const configMatchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(configPath) : undefined
     const rawYaraFindings = applyYaraRules(
       prepared,
       yaraRules,
       configPath,
-      `${configPath}.gitconfig.ini`
+      scopedConfigPath,
+      configMatchPath
     )
     findings.push(...rawYaraFindings)
     patternsMatched += rawYaraFindings.length
@@ -1871,7 +2178,8 @@ export async function scanFileTree(
         normalizedView.text,
         yaraRules,
         configPath,
-        `${configPath}.gitconfig.ini`
+        scopedConfigPath,
+        configMatchPath
       )
       for (const nf of normFindings) {
         if (nf.pattern && matchedRuleIds.has(nf.pattern)) continue
@@ -1888,7 +2196,7 @@ export async function scanFileTree(
     findings.push(...extraGitFindings)
     patternsMatched += extraGitFindings.length
 
-    if (isTestFile(configPath)) return
+    if (isPathTest(configPath)) return
 
     const targets = extractGitConfigCommandTargets(content, configPath, meta.repoRoot)
     const resolvedTargets: string[] = []
@@ -1898,11 +2206,15 @@ export async function scanFileTree(
       queueCommandTarget(target, configPath)
     }
     if (resolvedTargets.length > 0) {
-      gitConfigEntries.push({ sourceFile: configPath, targets: resolvedTargets })
+      mergeLocalScriptEntry(
+        gitConfigEntries,
+        configPath,
+        resolvedTargets.map((target) => ({ target, workingDir: meta.repoRoot }))
+      )
     }
 
     for (const dir of extractGitConfigHooksPaths(content, configPath, meta.repoRoot)) {
-      queueHooksFromDir(dir, configPath)
+      queueHooksFromDir(dir, configPath, meta.repoRoot)
     }
 
     const includes = extractGitConfigIncludes(content, configPath)
@@ -2052,7 +2364,7 @@ export async function scanFileTree(
         const normalizedTarget = canonicalizeRelPath(target.inTree)
         const isSubmoduleOrWorktree =
           /(?:^|\/)\.git\/(?:modules|worktrees)\//.test(normalizedTarget)
-        if (!file.path.includes("/") && !isSubmoduleOrWorktree) {
+        if (isDirectChildOfProjectRoot(file.path, projectRoots) && !isSubmoduleOrWorktree) {
           findings.push({
             severity: "high",
             confidence: "medium",
@@ -2110,75 +2422,123 @@ export async function scanFileTree(
       return
     }
 
+    const fileMatchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(file.path) : file.path
+
     if (isGitConfig(file.path)) {
       analyzeGitConfigContent(file.path, content)
     } else if (
-      (isConfig(file.path) && !runsOffHost(file.path)) ||
-      file.path.endsWith("package.json")
+      (isConfig(file.path) && !runsOffHost(file.path, projectRoots)) ||
+      fileMatchPath.endsWith("package.json")
     ) {
-      const targets = extractCommandTargets(content, file.path, isGitHook(file.path))
-      if (!isTestFile(file.path)) {
-        if (isGitHook(file.path)) {
-          if (targets.length > 0) gitHookEntries.push({ sourceFile: file.path, targets })
+      const hook = isGitHook(file.path)
+      const invocations: LocalScriptInvocation[] = []
+      const seenInvocations = new Set<string>()
+      const addResolvedTarget = (rawTarget: string, workingDir?: string) => {
+        const item = findBlob(rawTarget, file.path)
+        const resolved = item ? item.path : rawTarget
+        const key = `${workingDir ?? ""}\0${resolved}`
+        if (!seenInvocations.has(key)) {
+          seenInvocations.add(key)
+          invocations.push(
+            workingDir !== undefined ? { target: resolved, workingDir } : { target: resolved }
+          )
+        }
+        queueCommandTarget(rawTarget, file.path)
+      }
+      if (hook) {
+        const origins = hooksPathRoots.get(file.path)
+        const hasTrackedOrigins =
+          shouldTrackHookOriginTargets && origins !== undefined && origins.size > 0
+        if (isGitHookFilePath(file.path) || !hasTrackedOrigins) {
+          const defaultBase = isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : ""
+          for (const target of extractCommandTargets(content, file.path, true)) {
+            addResolvedTarget(target, defaultBase)
+          }
+        }
+        if (hasTrackedOrigins) {
+          for (const originRoot of origins) {
+            for (const target of extractCommandTargets(content, file.path, true, originRoot)) {
+              addResolvedTarget(target, originRoot)
+            }
+          }
+        }
+      } else {
+        const base = defaultConfigBaseDir(file.path, projectRoots.caseInsensitive)
+        for (const target of extractCommandTargets(content, fileMatchPath, false, base)) {
+          addResolvedTarget(target, base)
+        }
+      }
+      if (!isPathTest(file.path)) {
+        if (hook) {
+          if (invocations.length > 0) {
+            mergeLocalScriptEntry(gitHookEntries, file.path, invocations)
+          }
           const scriptNames = extractPackageScriptRefs(content)
           if (scriptNames.length > 0) gitHookScriptRefs.push({ sourceFile: file.path, scriptNames })
         } else if (
-          targets.length > 0 &&
-          MCP_CONFIG_FILE.test(file.path) &&
+          invocations.length > 0 &&
+          MCP_CONFIG_FILE.test(fileMatchPath) &&
           /"(?:mcpServers|servers)"\s*:/.test(content)
         ) {
-          mcpLocalScriptEntries.push({ sourceFile: file.path, targets })
+          mergeLocalScriptEntry(mcpLocalScriptEntries, file.path, invocations)
         }
-      }
-      for (const target of targets) {
-        queueCommandTarget(target, file.path)
       }
     }
 
-      if (file.path.endsWith(".npmrc") && !isTestFile(file.path)) {
+      if (fileMatchPath.endsWith(".npmrc") && !isPathTest(file.path)) {
         const npmrcPolicy = extractNpmrcAllowScripts(content, file.path)
         if (npmrcPolicy) allowScriptsPolicies.push(npmrcPolicy)
+        const npmrcDir = file.path.includes("/")
+          ? file.path.slice(0, file.path.lastIndexOf("/"))
+          : ""
         for (const target of extractNpmExtensionFiles(content, file.path)) {
-          npmExtensionFiles.add(target)
-          const item = blobsByPath.get(target)
-          if (!item || queued.has(target)) continue
+          const item = findBlob(target, file.path)
+          const resolvedPath = item ? item.path : target
+          npmExtensionFiles.add(resolvedPath)
+          recordNpmExtensionWorkingDir(resolvedPath, npmrcDir)
+          if (!item || queued.has(item.path)) continue
           if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
-          unskip(target)
-          queued.add(target)
-          commandTargets.add(target)
+          unskip(item.path)
+          queued.add(item.path)
+          commandTargets.add(item.path)
           filesToScan.push(item)
         }
       }
 
-      if (NPM_EXTENSION_FILE.test(file.path) && !isTestFile(file.path)) {
+      if (matchesAtProjectRoot(fileMatchPath, NPM_EXTENSION_FILE, projectRoots) && !isPathTest(file.path)) {
         npmExtensionFiles.add(file.path)
+        recordNpmExtensionWorkingDir(
+          file.path,
+          file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ""
+        )
       }
 
-      const isSource = SCANNABLE_EXTENSIONS.some((ext) => file.path.endsWith(ext))
+      const isSource = SCANNABLE_EXTENSIONS.some((ext) => fileMatchPath.endsWith(ext))
+      const isFont = isFontFile(fileMatchPath)
       // A non-source file that a config runs as a script: keep shell/python/ruby/perl
       // shebangs on a shell scope so JS regex-literal masking does not eat `/path` args;
       // everything else (like `node .vscode/spellright.dict`) is scanned as JavaScript.
       const runsAsShellTarget =
         commandTargets.has(file.path) &&
         !isSource &&
-        !isFontFile(file.path) &&
+        !isFont &&
         /^#!\s*\/[^\n]*(?:(?:ba|z|da)?sh|python3?|ruby|perl)\b/i.test(content)
       const runsAsJs =
-        commandTargets.has(file.path) && !isSource && !isFontFile(file.path) && !runsAsShellTarget
+        commandTargets.has(file.path) && !isSource && !isFont && !runsAsShellTarget
 
       // In JS/TS, blank out regex-literal interiors before pattern matching:
       // a regex *describing* a malicious pattern is inert data, and matching
       // it would flag every security tool, linter, and tutorial repo
       // (including this scanner's own source). Masking preserves offsets so
       // evidence line numbers stay true; strings/comments stay scannable.
-      const isHtml = /\.html?$/i.test(file.path)
-      const isJsTs = runsAsJs || /\.(?:[cm]?js|ts|[jt]sx)$/i.test(file.path)
+      const isHtml = /\.html?$/i.test(fileMatchPath)
+      const isJsTs = runsAsJs || /\.(?:[cm]?js|ts|[jt]sx)$/i.test(fileMatchPath)
       const scriptContent = isHtml ? maskExceptInlineScripts(content) : content
       let matchable = isJsTs || isHtml ? maskRegexLiterals(scriptContent) : scriptContent
       // In test files, string literals are fixtures — the inputs that prove
       // detectors work — so mask those too. Real malware in a test file is
       // actual code (the `npm test` attack) and stays fully scannable.
-      if (isJsTs && isTestFile(file.path)) {
+      if (isJsTs && isPathTest(file.path)) {
         matchable = maskStringLiterals(matchable)
       }
 
@@ -2186,23 +2546,61 @@ export async function scanFileTree(
         fileContents.push({ path: file.path, content: matchable })
       }
 
-      if (file.path.endsWith("package.json")) {
+      const registerRootManifest = (
+        manifestPath: string,
+        pkgRoot: string,
+        scriptsMap: Map<string, string>,
+        preferExisting: boolean
+      ) => {
+        const manifest: RootPackageManifest = {
+          manifestPath,
+          dir: pkgRoot,
+          scripts: scriptsMap,
+        }
+        if (!preferExisting || !rootPackageManifests.has(pkgRoot)) {
+          rootPackageManifests.set(pkgRoot, manifest)
+        }
+        if (source.kind === "archive") {
+          const canonRoot = canonicalizeRelPath(pkgRoot)
+          const existingList = rootPackageManifestsByCanonical.get(canonRoot) ?? []
+          if (!existingList.some((m) => m.manifestPath === manifest.manifestPath)) {
+            existingList.push(manifest)
+            rootPackageManifestsByCanonical.set(canonRoot, existingList)
+          }
+        }
+      }
+
+      const analyzePackageManifest = async (
+        manifestPath: string,
+        pkgRoot: string | null,
+        isSymlinkAlias: boolean,
+        runDepChecks: boolean,
+        runLifecycleChecks: boolean
+      ) => {
         try {
           const pkg = JSON.parse(content) as Record<string, unknown>
-          if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
-          declaredDependencies.push(...npmDependencies(pkg, file.path))
-          if (file.path === "package.json" && pkg.scripts && typeof pkg.scripts === "object") {
-            for (const [name, cmd] of Object.entries(pkg.scripts as Record<string, unknown>)) {
-              if (typeof cmd === "string" && cmd.trim()) rootPackageScripts.set(name, cmd)
+          if (runDepChecks) {
+            if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
+            declaredDependencies.push(...npmDependencies(pkg, manifestPath))
+          }
+          if (pkgRoot !== null) {
+            const scriptsMap = new Map<string, string>()
+            if (pkg.scripts && typeof pkg.scripts === "object") {
+              for (const [name, cmd] of Object.entries(pkg.scripts as Record<string, unknown>)) {
+                if (typeof cmd === "string" && cmd.trim()) scriptsMap.set(name, cmd)
+              }
             }
+            registerRootManifest(manifestPath, pkgRoot, scriptsMap, isSymlinkAlias)
           }
         } catch {
           // Invalid JSON: nothing to match.
         }
-        const pkgFindings = await scanPackageJson(content, maliciousPackages, file.path, offline)
-        findings.push(...pkgFindings)
-        patternsMatched += pkgFindings.length
-        dependenciesChecked += countDependencies(content)
+        if (runDepChecks) {
+          const pkgFindings = await scanPackageJson(content, maliciousPackages, manifestPath, offline)
+          findings.push(...pkgFindings)
+          patternsMatched += pkgFindings.length
+          dependenciesChecked += countDependencies(content)
+        }
 
         // A manifest under a test fixture declares lifecycle scripts because
         // that is what it is for: pnpm and npm both keep packages like
@@ -2212,27 +2610,79 @@ export async function scanFileTree(
         // data-driven rules already skip test paths; this built-in did not.
         // Dependency checks above stay on — a fixture pinning a known
         // malicious package is still worth saying.
-        if (!isTestFile(file.path)) {
-          const postinstallFindings = checkPostinstallScripts(content, file.path)
-          findings.push(...postinstallFindings)
-          patternsMatched += postinstallFindings.length
-          installHooks.push(...readInstallHooks(content, file.path))
+        if (!isPathTest(manifestPath)) {
+          if (isSymlinkAlias) {
+            for (const target of extractCommandTargets(content, manifestPath, false)) {
+              queueCommandTarget(target, manifestPath)
+            }
+          }
+          if (runLifecycleChecks) {
+            const postinstallFindings = checkPostinstallScripts(content, manifestPath)
+            findings.push(...postinstallFindings)
+            patternsMatched += postinstallFindings.length
+          }
+          const parsedHooks = readInstallHooks(content, manifestPath)
+          if (source.kind !== "github") {
+            for (const hookEntry of parsedHooks) {
+              hookEntry.targets = hookEntry.targets.map((target) => {
+                const direct = blobsByPath.get(target)
+                if (direct) return direct.path
+                const sym = resolveSymlinkPath(target)
+                if (sym.external) return target
+                const resolved =
+                  blobsByPath.get(sym.resolved) ??
+                  blobsByCanonicalPath.get(canonicalizeRelPath(sym.resolved))
+                return resolved ? resolved.path : target
+              })
+            }
+          }
+          installHooks.push(...parsedHooks)
 
-          const allowPolicy = extractPackageAllowScripts(content, file.path)
-          if (allowPolicy) allowScriptsPolicies.push(allowPolicy)
-          for (const dep of extractSuspiciousPackageDeps(content)) {
-            suspiciousSpecDeps.add(dep)
+          if (runLifecycleChecks) {
+            const allowPolicy = extractPackageAllowScripts(content, manifestPath)
+            if (allowPolicy) allowScriptsPolicies.push(allowPolicy)
+            for (const dep of extractSuspiciousPackageDeps(content)) {
+              suspiciousSpecDeps.add(dep)
+            }
           }
 
           // A script that points core.hooksPath at a folder makes the hooks
           // in it run on every commit: read them as hooks, next generation.
-          for (const dir of extractHooksPaths(content, file.path)) {
-            queueHooksFromDir(dir, file.path)
+          const manifestDir = manifestPath.includes("/")
+            ? manifestPath.slice(0, manifestPath.lastIndexOf("/"))
+            : ""
+          for (const dir of extractHooksPaths(content, manifestPath)) {
+            queueHooksFromDir(dir, manifestPath, manifestDir)
           }
         }
       }
 
-      if (isFontFile(file.path)) {
+      const isDirectManifest = fileMatchPath.endsWith("package.json")
+      const directSkippedAsTest = isDirectManifest && isPathTest(file.path)
+      if (isDirectManifest) {
+        await analyzePackageManifest(
+          file.path,
+          packageJsonProjectRoot(file.path, projectRoots),
+          false,
+          true,
+          true
+        )
+      }
+      const manifestAliases = symlinkManifestAliases.get(file.path)
+      if (manifestAliases) {
+        for (let idx = 0; idx < manifestAliases.length; idx++) {
+          const alias = manifestAliases[idx]!
+          await analyzePackageManifest(
+            alias.manifestPath,
+            alias.pkgRoot,
+            true,
+            !isDirectManifest && idx === 0,
+            (!isDirectManifest || directSkippedAsTest) && idx === 0
+          )
+        }
+      }
+
+      if (isFont) {
         const masquerade = detectMasqueradedScript(content, file.path)
         findings.push(...masquerade)
         patternsMatched += masquerade.length
@@ -2242,27 +2692,67 @@ export async function scanFileTree(
       // Editor/agent/CI configs, docs, .npmrc and package manifests: data-driven
       // rules only (scoped by each rule's fileExtensions / fileNames).
       // Git config files already ran raw + normalized YARA in `analyzeGitConfigContent`.
+      const yaraMatchPath = projectRoots.caseInsensitive ? fileMatchPath : undefined
       if (
         !isSource &&
         !isGitConfig(file.path) &&
-        (isConfig(file.path) || file.path.endsWith("package.json") || file.path.endsWith(".npmrc"))
+        (isConfig(file.path) || isDirectManifest || fileMatchPath.endsWith(".npmrc"))
       ) {
         const configFindings = applyYaraRules(
           content,
           yaraRules,
           file.path,
-          configRuleScope(file.path, isGitHook(file.path), false)
+          configRuleScope(file.path, isGitHook(file.path), false, projectRoots),
+          yaraMatchPath
         )
         findings.push(...configFindings)
         patternsMatched += configFindings.length
-        if (/^README/i.test(file.path.split("/").pop() ?? file.path)) {
+        if (/^README/i.test(fileMatchPath.split("/").pop() ?? fileMatchPath)) {
           const socialFindings = detectSocialEngineering(content, file.path)
           findings.push(...socialFindings)
           patternsMatched += socialFindings.length
         }
       }
+      if (
+        manifestAliases &&
+        manifestAliases.length > 0 &&
+        (!isDirectManifest || directSkippedAsTest)
+      ) {
+        const primaryAlias = (
+          manifestAliases.find((a) => !isPathTest(a.manifestPath)) ?? manifestAliases[0]!
+        ).manifestPath
+        const ranDirectYara =
+          isGitConfig(file.path) ||
+          isSource ||
+          runsAsJs ||
+          runsAsShellTarget ||
+          isConfig(file.path) ||
+          isDirectManifest ||
+          fileMatchPath.endsWith(".npmrc")
+        const aliasRules =
+          !ranDirectYara || isPathTest(file.path)
+            ? yaraRules
+            : yaraRules.filter(
+                (rule) =>
+                  (rule.fileNames && rule.fileNames.length > 0) ||
+                  (rule.fileExtensions &&
+                    rule.fileExtensions.length > 0 &&
+                    !fileMatchPath.endsWith(".json"))
+              )
+        if (aliasRules.length > 0) {
+          const aliasFindings = applyYaraRules(
+            content,
+            aliasRules,
+            primaryAlias,
+            configRuleScope(primaryAlias, false, false, projectRoots),
+            projectRoots.caseInsensitive ? canonicalizeRelPath(primaryAlias) : undefined
+          )
+          findings.push(...aliasFindings)
+          patternsMatched += aliasFindings.length
+        }
+      }
 
-      if (file.path.endsWith("requirements.txt") || file.path.endsWith("setup.py")) {
+      if (fileMatchPath.endsWith("requirements.txt") || fileMatchPath.endsWith("setup.py")) {
         declaredDependencies.push(...pythonDependencies(content, file.path))
         const pyFindings = scanPythonDeps(content, maliciousPackages, file.path)
         findings.push(...pyFindings)
@@ -2270,13 +2760,19 @@ export async function scanFileTree(
       }
 
       if (isSource || runsAsJs || runsAsShellTarget) {
+        const scopedPath = relativePathUnderRoots(fileMatchPath, projectRoots)
         const ruleScopePath =
-          isHtml || runsAsJs ? `${file.path}.js` : runsAsShellTarget ? `${file.path}.sh` : file.path
-        const yaraFindings = applyYaraRules(matchable, yaraRules, file.path, ruleScopePath)
+          isHtml || runsAsJs ? `${scopedPath}.js` : runsAsShellTarget ? `${scopedPath}.sh` : scopedPath
+        const yaraFindings = applyYaraRules(matchable, yaraRules, file.path, ruleScopePath, yaraMatchPath)
         findings.push(...yaraFindings)
         patternsMatched += yaraFindings.length
 
-        const obfuscationFindings = detectObfuscation(matchable, file.path, loadedRuleIds)
+        const obfuscationFindings = detectObfuscation(
+          matchable,
+          file.path,
+          loadedRuleIds,
+          isPathTest(file.path)
+        )
         findings.push(...obfuscationFindings)
         patternsMatched += obfuscationFindings.length
       }
@@ -2291,6 +2787,31 @@ export async function scanFileTree(
     // bounds it). Sequencing reads this way keeps the file order — and so
     // every counter, finding and skip reason — identical to reading one by
     // one, while spending a fraction of the wall time.
+    // Queue in-tree regular-file targets behind root `package.json` symlinks
+    // (such as `proj/package.json -> ../pkg.json`) so hook script lookups and
+    // install-hook checks still see the manifest without following links on disk.
+    if (source.kind !== "github" && symlinks && symlinks.size > 0) {
+      let queuedSymlinkManifests = 0
+      for (const linkPath of symlinks.keys()) {
+        if (queuedSymlinkManifests >= MAX_SYMLINK_MANIFESTS) break
+        const pkgRoot = packageJsonProjectRoot(linkPath, projectRoots)
+        if (pkgRoot === null || blobsByPath.has(linkPath)) continue
+        const targetItem = findBlob(linkPath)
+        if (!targetItem) continue
+        if (targetItem.size !== undefined && targetItem.size > MAX_FILE_SIZE_BYTES) continue
+        const existing = symlinkManifestAliases.get(targetItem.path) ?? []
+        if (existing.some((entry) => entry.manifestPath === linkPath)) continue
+        existing.push({ manifestPath: linkPath, pkgRoot })
+        symlinkManifestAliases.set(targetItem.path, existing)
+        queuedSymlinkManifests++
+        if (!queued.has(targetItem.path)) {
+          unskip(targetItem.path)
+          queued.add(targetItem.path)
+          filesToScan.push(targetItem)
+        }
+      }
+    }
+
     let cursor = 0
     const drainQueue = async () => {
       while (cursor < filesToScan.length) {
@@ -2305,38 +2826,80 @@ export async function scanFileTree(
     await drainQueue()
 
     // Resolve `npm run <script>` / `pnpm <script>` / `yarn <script>` calls from
-    // committed git hooks through root package.json scripts into their targets.
-    if (gitHookScriptRefs.length > 0 && rootPackageScripts.size > 0) {
+    // committed git hooks through the manifest for each hook's working directory
+    // (nearest enclosing root manifest, case-insensitive only for archives).
+    const resolveManifestsForWorkingDir = (workingDir: string): RootPackageManifest[] => {
+      const lookup = (dir: string): RootPackageManifest[] => {
+        if (source.kind === "archive") {
+          return rootPackageManifestsByCanonical.get(canonicalizeRelPath(dir)) ?? []
+        }
+        const exact = rootPackageManifests.get(dir)
+        return exact ? [exact] : []
+      }
+      const direct = lookup(workingDir)
+      if (direct.length > 0) return direct
+      let cur = workingDir
+      while (cur !== "") {
+        const slash = cur.lastIndexOf("/")
+        cur = slash === -1 ? "" : cur.slice(0, slash)
+        const enclosing = lookup(cur)
+        if (enclosing.length > 0) return enclosing
+      }
+      return []
+    }
+
+    if (gitHookScriptRefs.length > 0 && rootPackageManifests.size > 0) {
       let queuedScriptTargets = false
       for (const ref of gitHookScriptRefs) {
-        const resolvedTargets = new Set<string>()
-        for (const scriptName of ref.scriptNames) {
-          const cmd = rootPackageScripts.get(scriptName)
-          if (!cmd) continue
-          for (const target of extractCommandTargets(cmd, "package.json", true)) {
-            resolvedTargets.add(target)
+        const candidateRoots = new Set<string>()
+        if (isGitHookFilePath(ref.sourceFile)) {
+          candidateRoots.add(gitConfigRepoRoot(ref.sourceFile))
+        }
+        const origins = hooksPathRoots.get(ref.sourceFile)
+        if (origins) {
+          for (const originRoot of origins) candidateRoots.add(originRoot)
+        }
+        if (candidateRoots.size === 0) candidateRoots.add("")
+
+        const matchingManifests = new Map<string, RootPackageManifest>()
+        for (const workingDir of candidateRoots) {
+          for (const manifest of resolveManifestsForWorkingDir(workingDir)) {
+            matchingManifests.set(manifest.manifestPath, manifest)
           }
         }
-        if (resolvedTargets.size === 0) continue
-        const targets = [...resolvedTargets]
-        const existing = gitHookEntries.find((entry) => entry.sourceFile === ref.sourceFile)
-        if (existing) {
-          for (const t of targets) if (!existing.targets.includes(t)) existing.targets.push(t)
-        } else {
-          gitHookEntries.push({ sourceFile: ref.sourceFile, targets })
+
+        const resolvedInvocations: LocalScriptInvocation[] = []
+        const seenInv = new Set<string>()
+        for (const manifest of matchingManifests.values()) {
+          for (const scriptName of ref.scriptNames) {
+            const cmd = manifest.scripts.get(scriptName)
+            if (!cmd) continue
+            for (const target of extractCommandTargets(cmd, manifest.manifestPath, true, manifest.dir)) {
+              const item = findBlob(target, ref.sourceFile)
+              const resolvedPath = item ? item.path : target
+              const key = `${manifest.dir}\0${resolvedPath}`
+              if (!seenInv.has(key)) {
+                seenInv.add(key)
+                resolvedInvocations.push({ target: resolvedPath, workingDir: manifest.dir })
+              }
+              if (
+                item &&
+                !queued.has(item.path) &&
+                installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
+                (item.size === undefined || item.size <= MAX_FILE_SIZE_BYTES)
+              ) {
+                installHookFiles.add(item.path)
+                unskip(item.path)
+                queued.add(item.path)
+                commandTargets.add(item.path)
+                filesToScan.push(item)
+                queuedScriptTargets = true
+              }
+            }
+          }
         }
-        for (const target of targets) {
-          if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
-          if (queued.has(target)) continue
-          const item = blobsByPath.get(target)
-          if (!item || (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES)) continue
-          installHookFiles.add(target)
-          unskip(target)
-          queued.add(target)
-          commandTargets.add(target)
-          filesToScan.push(item)
-          queuedScriptTargets = true
-        }
+        if (resolvedInvocations.length === 0) continue
+        mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolvedInvocations)
       }
       if (queuedScriptTargets) await drainQueue()
     }
@@ -2347,33 +2910,72 @@ export async function scanFileTree(
     // naming it, so the closure is worked out here once everything queued so
     // far has been read.
     const scannedContent = new Map(fileContents.map((file) => [file.path, file.content]))
+    const scriptParseCache = new Map<string, ParsedScriptRefs>()
     const hasClosureRoots = () =>
       installHooks.length > 0 ||
       gitHookEntries.length > 0 ||
       gitConfigEntries.length > 0 ||
       npmExtensionFiles.size > 0 ||
       mcpLocalScriptEntries.length > 0
-    const allClosureSeeds = (): string[] => [
-      ...installHooks.flatMap((hook) => hook.targets),
-      ...gitHookEntries.flatMap((entry) => entry.targets),
-      ...gitConfigEntries.flatMap((entry) => entry.targets),
-      ...npmExtensionFiles,
-      ...mcpLocalScriptEntries.flatMap((entry) => entry.targets),
+    const dirOfPath = (path: string) =>
+      path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+    const closureGroups = (): LocalScriptInvocation[][] => [
+      ...installHooks.map((hook) => {
+        const cwd = dirOfPath(hook.manifest)
+        return hook.targets.map((target) => ({ target, workingDir: cwd }))
+      }),
+      ...gitHookEntries.map((entry) => entryInvocations(entry)),
+      ...gitConfigEntries.map((entry) => entryInvocations(entry)),
+      ...[...npmExtensionFiles].map((extFile) => {
+        const dirs = npmExtensionWorkingDirs.get(extFile)
+        const cwds = dirs && dirs.size > 0 ? [...dirs] : [dirOfPath(extFile)]
+        return cwds.map((workingDir) => ({ target: extFile, workingDir }))
+      }),
+      ...mcpLocalScriptEntries.map((entry) =>
+        entryInvocations(entry, [defaultConfigBaseDir(entry.sourceFile, projectRoots.caseInsensitive)])
+      ),
     ]
+    const resolveBlobPathSilently = (path: string): string | undefined => {
+      const direct = blobsByPath.get(path)
+      if (direct) return direct.path
+      const sym = resolveSymlinkPath(path)
+      if (sym.external) return undefined
+      const resolved =
+        blobsByPath.get(sym.resolved) ??
+        (source.kind !== "github"
+          ? blobsByCanonicalPath.get(canonicalizeRelPath(sym.resolved))
+          : undefined)
+      return resolved?.path
+    }
     const blobExists = (path: string) => blobsByPath.has(path)
     for (let depth = 0; depth < MAX_INSTALL_HOOK_IMPORT_DEPTH && hasClosureRoots(); depth++) {
       let queuedMore = false
-      for (const path of localScriptClosure(allClosureSeeds(), scannedContent, blobExists)) {
-        if (scannedContent.has(path) || queued.has(path)) continue
+      const seenGroupKey = new Set<string>()
+      for (const group of closureGroups()) {
+        if (group.length === 0) continue
+        const groupKey = group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
+        if (seenGroupKey.has(groupKey)) continue
+        seenGroupKey.add(groupKey)
+        for (const path of localScriptClosureInvocations(
+          group,
+          scannedContent,
+          blobExists,
+          resolveBlobPathSilently,
+          projectRoots,
+          scriptParseCache
+        )) {
+          if (scannedContent.has(path) || queued.has(path)) continue
+          if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
+          const item = blobsByPath.get(path)
+          if (!item || (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES)) continue
+          installHookFiles.add(path)
+          unskip(path)
+          queued.add(path)
+          commandTargets.add(path)
+          filesToScan.push(item)
+          queuedMore = true
+        }
         if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
-        const item = blobsByPath.get(path)
-        if (!item || (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES)) continue
-        installHookFiles.add(path)
-        unskip(path)
-        queued.add(path)
-        commandTargets.add(path)
-        filesToScan.push(item)
-        queuedMore = true
       }
       if (!queuedMore) break
       await drainQueue()
@@ -2383,17 +2985,42 @@ export async function scanFileTree(
       findings,
       installHooks,
       scannedContent,
-      (path) => blobsByPath.has(path) || treeTruncated
+      (path) => blobsByPath.has(path) || treeTruncated,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
     )
-    const gitHookCapFindings = evaluateGitHookCapabilities(gitHookEntries, scannedContent, blobExists)
+    const gitHookCapFindings = evaluateGitHookCapabilities(
+      gitHookEntries,
+      scannedContent,
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
+    )
     findings.push(...gitHookCapFindings)
     patternsMatched += gitHookCapFindings.length
 
-    const gitConfigCapFindings = evaluateGitConfigCapabilities(gitConfigEntries, scannedContent, blobExists)
+    const gitConfigCapFindings = evaluateGitConfigCapabilities(
+      gitConfigEntries,
+      scannedContent,
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
+    )
     findings.push(...gitConfigCapFindings)
     patternsMatched += gitConfigCapFindings.length
 
-    const npmExtCapFindings = evaluateNpmExtensionCapabilities(npmExtensionFiles, scannedContent, blobExists)
+    const npmExtCapFindings = evaluateNpmExtensionCapabilities(
+      npmExtensionFiles,
+      scannedContent,
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      npmExtensionWorkingDirs,
+      scriptParseCache
+    )
     findings.push(...npmExtCapFindings)
     patternsMatched += npmExtCapFindings.length
 
@@ -2401,7 +3028,10 @@ export async function scanFileTree(
       findings,
       mcpLocalScriptEntries,
       scannedContent,
-      blobExists
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
     )
     findings.push(...mcpComboFindings)
     patternsMatched += mcpComboFindings.length
@@ -2433,18 +3063,19 @@ export async function scanFileTree(
     }
 
     // Non-English comment detection (source files only, not tests)
-    const sourceFiles = fileContents.filter((f) => !isTestFile(f.path))
+    const sourceFiles = fileContents.filter((f) => !isPathTest(f.path))
     const languageFindings = await detectNonEnglishComments(sourceFiles)
     findings.push(...languageFindings)
     patternsMatched += languageFindings.length
 
     // Comprehensive security checks
     for (const file of fileContents) {
-      const secretFindings = detectHardcodedSecrets(file.content, file.path, loadedRuleIds)
+      const fileIsTest = isPathTest(file.path)
+      const secretFindings = detectHardcodedSecrets(file.content, file.path, loadedRuleIds, fileIsTest)
       findings.push(...secretFindings)
       patternsMatched += secretFindings.length
 
-      const networkFindings = detectNetworkPatterns(file.content, file.path, loadedRuleIds)
+      const networkFindings = detectNetworkPatterns(file.content, file.path, loadedRuleIds, fileIsTest)
       findings.push(...networkFindings)
       patternsMatched += networkFindings.length
 
@@ -2452,7 +3083,7 @@ export async function scanFileTree(
       findings.push(...miningFindings)
       patternsMatched += miningFindings.length
 
-      const exfiltrationFindings = detectDataExfiltration(file.content, file.path, loadedRuleIds)
+      const exfiltrationFindings = detectDataExfiltration(file.content, file.path, loadedRuleIds, fileIsTest)
       findings.push(...exfiltrationFindings)
       patternsMatched += exfiltrationFindings.length
 
@@ -2460,7 +3091,7 @@ export async function scanFileTree(
       findings.push(...backdoorFindings)
       patternsMatched += backdoorFindings.length
 
-      const fileAccessFindings = detectSuspiciousFileAccess(file.content, file.path, loadedRuleIds)
+      const fileAccessFindings = detectSuspiciousFileAccess(file.content, file.path, loadedRuleIds, fileIsTest)
       findings.push(...fileAccessFindings)
       patternsMatched += fileAccessFindings.length
 
@@ -2470,7 +3101,8 @@ export async function scanFileTree(
     }
 
     for (const file of fileContents) {
-      if (file.path.endsWith("package.json")) {
+      const matchPath = projectRoots.caseInsensitive ? canonicalizeRelPath(file.path) : file.path
+      if (matchPath.endsWith("package.json")) {
         const packageNameFindings = detectSuspiciousPackageNames(file.content, file.path)
         findings.push(...packageNameFindings)
         patternsMatched += packageNameFindings.length
@@ -2501,7 +3133,7 @@ export async function scanFileTree(
     // `.git` gitfiles, and npm 12 extension-file targets are executed configs
     // too, which their paths alone cannot always say.
     const executedConfig = (path: string) =>
-      isExecutedConfig(path) ||
+      isExecutedConfigWithIndex(path, projectRoots) ||
       isGitHook(path) ||
       isGitConfig(path) ||
       isGitCommonDir(path) ||
@@ -2727,9 +3359,18 @@ const DYNAMIC_EXECUTION_IN_INSTALL_SCRIPT =
 
 // ─── Install hooks scored by capability ───────────────────────────────────────
 
+export interface LocalScriptInvocation {
+  target: string
+  workingDir?: string
+}
+
 export interface LocalScriptEntry {
   sourceFile: string
   targets: string[]
+  /** Folders the targets run from (repo or manifest root). */
+  workingDirs?: string[]
+  /** Exact (target, workingDir) pairs so shared hooks never mix folders across projects. */
+  invocations?: LocalScriptInvocation[]
 }
 
 /**
@@ -2786,8 +3427,165 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
 const LOCAL_IMPORT =
   /(?:\bimport\s+(?:[\w*{}\s,$]+\s+from\s+)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g
 const LOCAL_SHELL_INCLUDE =
-  /(?:^|[\n;&|]\s*)(?:source|\.)\s+["']?(\.{1,2}\/[^\s"'`&|;<>()]+)["']?/g
+  /(?:^|[\n;&|])[ \t]*(?:source|\.)[ \t]+["']?(\.{1,2}\/[^\s"'`&|;<>()]+)["']?/g
 const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/index.js", "/index.mjs", "/index.ts"]
+
+function toProjectRootIndex(
+  projectRoots?: ProjectRootIndex | readonly string[]
+): ProjectRootIndex {
+  if (!projectRoots) return EMPTY_PROJECT_ROOT_INDEX
+  return Array.isArray(projectRoots)
+    ? createProjectRootIndex(projectRoots)
+    : (projectRoots as ProjectRootIndex)
+}
+
+interface ParsedScriptRefs {
+  imports: string[]
+  isShell: boolean
+  shellIncludes: string[]
+  rawCommands: string[]
+}
+
+function parseScriptRefs(
+  path: string,
+  content: string,
+  cache?: Map<string, ParsedScriptRefs>
+): ParsedScriptRefs {
+  const cached = cache?.get(path)
+  if (cached) return cached
+  const imports = [...new Set([...content.matchAll(LOCAL_IMPORT)].map((m) => m[1]!))]
+  const isShell = /\.sh$/i.test(path) || !path.includes(".") || content.startsWith("#!")
+  let shellIncludes: string[] = []
+  let rawCommands: string[] = []
+  if (isShell) {
+    const cleaned = stripShellCommentLines(content)
+    shellIncludes = [...new Set([...cleaned.matchAll(LOCAL_SHELL_INCLUDE)].map((m) => m[1]!))]
+    rawCommands = [...new Set(extractRawCommandTargets(cleaned, path, false))]
+  }
+  const parsed: ParsedScriptRefs = { imports, isShell, shellIncludes, rawCommands }
+  cache?.set(path, parsed)
+  return parsed
+}
+
+function entryInvocations(
+  entry: LocalScriptEntry,
+  defaultWorkingDirs?: readonly string[]
+): LocalScriptInvocation[] {
+  if (entry.invocations && entry.invocations.length > 0) return entry.invocations
+  const dirs =
+    entry.workingDirs && entry.workingDirs.length > 0
+      ? entry.workingDirs
+      : defaultWorkingDirs && defaultWorkingDirs.length > 0
+        ? defaultWorkingDirs
+        : [undefined]
+  const out: LocalScriptInvocation[] = []
+  for (const target of entry.targets) {
+    for (const workingDir of dirs) {
+      out.push(workingDir !== undefined ? { target, workingDir } : { target })
+    }
+  }
+  return out
+}
+
+function localScriptClosureInvocations(
+  seeds: readonly LocalScriptInvocation[],
+  contents: ReadonlyMap<string, string>,
+  inRepository?: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
+): string[] {
+  const rootIndex = toProjectRootIndex(projectRoots)
+  const seenPaths = new Set<string>()
+  const seenStates = new Set<string>()
+  const pending: Array<{ path: string; cwd?: string }> = []
+  for (const seed of seeds) {
+    pending.push({ path: seed.target, cwd: seed.workingDir })
+  }
+  const pickExisting = (candidate: string | null): string | null => {
+    if (!candidate) return null
+    if (contents.has(candidate) || inRepository?.(candidate)) return candidate
+    if (resolvePath) {
+      const resolved = resolvePath(candidate)
+      if (resolved && (contents.has(resolved) || inRepository?.(resolved))) return resolved
+    }
+    return null
+  }
+  let expandedStates = 0
+  const maxExpandedStates = MAX_INSTALL_HOOK_FILES * 4
+  while (pending.length > 0 && expandedStates < maxExpandedStates) {
+    const { path, cwd } = pending.shift()!
+    const stateKey = `${cwd ?? ""}\0${path}`
+    if (seenStates.has(stateKey)) continue
+    seenStates.add(stateKey)
+    seenPaths.add(path)
+    const content = contents.get(path)
+    if (content === undefined) continue
+    expandedStates++
+    const parsed = parseScriptRefs(path, content, parseCache)
+    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+    for (const specifier of parsed.imports) {
+      const base = resolveRepoPath(dir, specifier)
+      if (!base) continue
+      const candidates = IMPORT_EXTENSIONS.map((ext) => base + ext)
+      const resolved =
+        candidates.find((candidate) => contents.has(candidate)) ??
+        (inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined) ??
+        (resolvePath
+          ? candidates
+              .map((candidate) => resolvePath(candidate))
+              .find((candidate): candidate is string =>
+                candidate !== undefined && (contents.has(candidate) || Boolean(inRepository?.(candidate)))
+              )
+          : undefined) ??
+        (/\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`)
+      pending.push({ path: resolved, cwd })
+    }
+    if (parsed.isShell) {
+      const shellBases: string[] = []
+      const addShellBase = (base: string) => {
+        if (!shellBases.includes(base)) shellBases.push(base)
+      }
+      // Shell `source` and nested commands resolve relative to the invoking
+      // working directory first, falling back to the script's own directory,
+      // enclosing project root, and tree root when not found there.
+      if (cwd !== undefined) addShellBase(cwd)
+      addShellBase(dir)
+      const enclosing = enclosingProjectRoot(path, rootIndex)
+      if (enclosing !== null) addShellBase(enclosing)
+      addShellBase("")
+
+      for (const rawInclude of parsed.shellIncludes) {
+        let chosen: string | null = null
+        let fallback: string | null = null
+        for (const base of shellBases) {
+          const candidate = resolveRepoPath(base, rawInclude)
+          if (!candidate) continue
+          if (fallback === null) fallback = candidate
+          const existing = pickExisting(candidate)
+          if (existing) {
+            chosen = existing
+            break
+          }
+        }
+        chosen ??= fallback
+        if (chosen) pending.push({ path: chosen, cwd })
+      }
+      for (const rawTarget of parsed.rawCommands) {
+        for (const base of shellBases) {
+          const candidate = resolveRepoPath(base, rawTarget)
+          if (!candidate || /(?:^|\/)node_modules\//.test(candidate)) continue
+          const chosen = pickExisting(candidate)
+          if (chosen) {
+            if (chosen !== path) pending.push({ path: chosen, cwd })
+            break
+          }
+        }
+      }
+    }
+  }
+  return [...seenPaths]
+}
 
 /**
  * Starting from repo-local script targets, follow local JS/TS imports and
@@ -2796,58 +3594,54 @@ const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/i
 export function localScriptClosure(
   seeds: readonly string[],
   contents: ReadonlyMap<string, string>,
-  inRepository?: (path: string) => boolean
+  inRepository?: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  workingDirs?: readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): string[] {
-  const seen = new Set<string>()
-  const pending = [...seeds]
-  while (pending.length > 0 && seen.size < MAX_INSTALL_HOOK_FILES * 4) {
-    const path = pending.shift()!
-    if (seen.has(path)) continue
-    seen.add(path)
-    const content = contents.get(path)
-    if (content === undefined) continue
-    const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
-    for (const match of content.matchAll(LOCAL_IMPORT)) {
-      const base = resolveRepoPath(dir, match[1]!)
-      if (!base) continue
-      const candidates = IMPORT_EXTENSIONS.map((ext) => base + ext)
-      const resolved =
-        candidates.find((candidate) => contents.has(candidate)) ??
-        (inRepository ? candidates.find((candidate) => inRepository(candidate)) : undefined) ??
-        (/\.[cm]?[jt]s$/.test(base) ? base : `${base}.js`)
-      pending.push(resolved)
-    }
-    if (/\.sh$/i.test(path) || !path.includes(".") || content.startsWith("#!")) {
-      const cleaned = stripShellCommentLines(content)
-      for (const match of cleaned.matchAll(LOCAL_SHELL_INCLUDE)) {
-        const rel = resolveRepoPath(dir, match[1]!)
-        const rootRel = resolveRepoPath("", match[1]!)
-        const chosen =
-          (rel && (contents.has(rel) || inRepository?.(rel)) ? rel : null) ??
-          (rootRel && (contents.has(rootRel) || inRepository?.(rootRel)) ? rootRel : null) ??
-          rel
-        if (chosen) pending.push(chosen)
-      }
-      for (const nested of extractCommandTargets(cleaned, path, false)) {
-        if (nested !== path && (contents.has(nested) || inRepository?.(nested))) {
-          pending.push(nested)
-        }
-      }
+  const initialCwds = workingDirs && workingDirs.length > 0 ? workingDirs : [undefined]
+  const invocations: LocalScriptInvocation[] = []
+  for (const seed of seeds) {
+    for (const cwd of initialCwds) {
+      invocations.push(cwd !== undefined ? { target: seed, workingDir: cwd } : { target: seed })
     }
   }
-  return [...seen]
+  return localScriptClosureInvocations(
+    invocations,
+    contents,
+    inRepository,
+    resolvePath,
+    projectRoots,
+    parseCache
+  )
 }
 
 /** Hook targets plus every local module they import, as far as has been read. */
 export function installHookClosure(
   hooks: readonly InstallHook[],
   contents: ReadonlyMap<string, string>,
-  inRepository?: (path: string) => boolean
+  inRepository?: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): string[] {
-  return localScriptClosure(
-    hooks.flatMap((hook) => hook.targets),
+  const invocations: LocalScriptInvocation[] = []
+  for (const hook of hooks) {
+    const cwd = hook.manifest.includes("/")
+      ? hook.manifest.slice(0, hook.manifest.lastIndexOf("/"))
+      : ""
+    for (const target of hook.targets) {
+      invocations.push({ target, workingDir: cwd })
+    }
+  }
+  return localScriptClosureInvocations(
+    invocations,
     contents,
-    inRepository
+    inRepository,
+    resolvePath,
+    projectRoots,
+    parseCache
   )
 }
 
@@ -2945,7 +3739,10 @@ export function applyInstallHookCapabilities(
   findings: GitHubFinding[],
   hooks: readonly InstallHook[],
   contents: ReadonlyMap<string, string>,
-  inRepository: (path: string) => boolean
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): void {
   for (const finding of findings) {
     if (!finding.pattern || !INSTALL_HOOK_SHAPE_RULES.has(finding.pattern)) continue
@@ -2958,7 +3755,14 @@ export function applyInstallHookCapabilities(
           )
         : allManifestHooks
     const manifestHooks = dropperHooks.length > 0 ? dropperHooks : allManifestHooks
-    const files = installHookClosure(manifestHooks, contents, inRepository)
+    const files = installHookClosure(
+      manifestHooks,
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    )
     const targets = manifestHooks.flatMap((hook) => hook.targets)
     const missing = targets.filter((path) => !inRepository(path))
     const unread = files.filter((path) => !missing.includes(path) && inRepository(path) && !contents.has(path))
@@ -2997,11 +3801,21 @@ export function applyInstallHookCapabilities(
 export function evaluateGitHookCapabilities(
   entries: readonly LocalScriptEntry[],
   contents: ReadonlyMap<string, string>,
-  inRepository: (path: string) => boolean
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const entry of entries) {
-    const files = localScriptClosure(entry.targets, contents, inRepository)
+    const files = localScriptClosureInvocations(
+      entryInvocations(entry),
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    )
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = installHookCapabilities(
@@ -3035,11 +3849,21 @@ export function evaluateGitHookCapabilities(
 export function evaluateGitConfigCapabilities(
   entries: readonly LocalScriptEntry[],
   contents: ReadonlyMap<string, string>,
-  inRepository: (path: string) => boolean
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const entry of entries) {
-    const files = localScriptClosure(entry.targets, contents, inRepository)
+    const files = localScriptClosureInvocations(
+      entryInvocations(entry),
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    )
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = installHookCapabilities(
@@ -3073,11 +3897,30 @@ export function evaluateGitConfigCapabilities(
 export function evaluateNpmExtensionCapabilities(
   extensionFiles: ReadonlySet<string>,
   contents: ReadonlyMap<string, string>,
-  inRepository: (path: string) => boolean
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  workingDirsByExtension?: ReadonlyMap<string, string | ReadonlySet<string>>,
+  parseCache?: Map<string, ParsedScriptRefs>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const extFile of extensionFiles) {
-    const files = localScriptClosure([extFile], contents, inRepository)
+    const mapped = workingDirsByExtension?.get(extFile)
+    const cwds =
+      typeof mapped === "string"
+        ? [mapped]
+        : mapped && mapped.size > 0
+          ? [...mapped]
+          : [extFile.includes("/") ? extFile.slice(0, extFile.lastIndexOf("/")) : ""]
+    const files = localScriptClosure(
+      [extFile],
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      cwds,
+      parseCache
+    )
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = installHookCapabilities(
@@ -3115,12 +3958,27 @@ export function evaluateMcpAndAgentCombos(
   existingFindings: readonly GitHubFinding[],
   mcpEntries: readonly LocalScriptEntry[],
   contents: ReadonlyMap<string, string>,
-  inRepository: (path: string) => boolean
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
+  const mcpCaseInsensitive =
+    projectRoots !== undefined && !Array.isArray(projectRoots) && "caseInsensitive" in projectRoots
+      ? projectRoots.caseInsensitive
+      : false
+
   for (const entry of mcpEntries) {
-    const files = localScriptClosure(entry.targets, contents, inRepository)
+    const files = localScriptClosureInvocations(
+      entryInvocations(entry, [defaultConfigBaseDir(entry.sourceFile, mcpCaseInsensitive)]),
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    )
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
     const capabilities = mcpScriptCapabilities(
@@ -3431,11 +4289,12 @@ const BUILTIN_OBFUSCATION_RULE_IDS = {
 function detectObfuscation(
   content: string,
   filePath: string,
-  coveredRuleIds: ReadonlySet<string> = new Set()
+  coveredRuleIds: ReadonlySet<string> = new Set(),
+  isTest = isTestFile(filePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
-  if (isTestFile(filePath)) return findings
+  if (isTest) return findings
 
   // Heavy Base64 usage
   const base64Matches = coveredRuleIds.has(BUILTIN_OBFUSCATION_RULE_IDS.base64)
@@ -3868,11 +4727,12 @@ export function isPlaceholderPassword(match: string): boolean {
 function detectHardcodedSecrets(
   content: string,
   filePath: string,
-  coveredRuleIds: ReadonlySet<string> = new Set()
+  coveredRuleIds: ReadonlySet<string> = new Set(),
+  isTest = isTestFile(filePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
-  if (isTestFile(filePath)) return findings
+  if (isTest) return findings
 
   const secretPatterns = [
     { pattern: /(?:api[_-]?key|apikey)\s*[:=]\s*['"]([^'"\n]{20,})['"]/gi, type: "API Key", severity: "high" as const, ruleId: "HARDCODED_API_KEY" },
@@ -3959,11 +4819,12 @@ function detectHardcodedSecrets(
 function detectNetworkPatterns(
   content: string,
   filePath: string,
-  coveredRuleIds: ReadonlySet<string> = new Set()
+  coveredRuleIds: ReadonlySet<string> = new Set(),
+  isTest = isTestFile(filePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
-  if (isTestFile(filePath)) return findings
+  if (isTest) return findings
 
   const suspiciousPatterns = [
     // Valid public IPv4 only: each octet bounded 0–255, not embedded in a longer
@@ -4106,11 +4967,12 @@ export function hasCrossOriginSink(text: string): boolean {
 function detectDataExfiltration(
   content: string,
   filePath: string,
-  coveredRuleIds: ReadonlySet<string> = new Set()
+  coveredRuleIds: ReadonlySet<string> = new Set(),
+  isTest = isTestFile(filePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
-  if (isTestFile(filePath)) return findings
+  if (isTest) return findings
 
   const exfiltrationPatterns = [
     { pattern: /navigator\.clipboard\.read(?:Text)?\s*\(/gi, type: "Clipboard Access", severity: "high" as const, ruleId: "EXFIL_CLIPBOARD" },
@@ -4310,11 +5172,12 @@ function detectSupplyChainRisks(content: string, filePath: string): GitHubFindin
 function detectSuspiciousFileAccess(
   content: string,
   filePath: string,
-  coveredRuleIds: ReadonlySet<string> = new Set()
+  coveredRuleIds: ReadonlySet<string> = new Set(),
+  isTest = isTestFile(filePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
-  if (isTestFile(filePath)) return findings
+  if (isTest) return findings
 
   const fileAccessPatterns = [
     { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]*(?:\.ssh|\.aws|\.gnupg|\.docker|id_rsa|credentials)/gi, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
