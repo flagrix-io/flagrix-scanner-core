@@ -719,12 +719,15 @@ describe("scanFileTree — local/archive .git/hooks and .git/config inspection",
       climb[`${deep}/d${i}/.git/config`] = config
       if (i < 100) same[`${deep}/d${i}/.git/config`] = config
     }
-    // 1,000 repos share a 1 MB hook: one ref repeated, or one 1 MB ref.
+    // 1,000 repos share a 1 MB hook: one ref repeated, one 1 MB ref with
+    // many folders, or one 1 MB folder name.
     const repeated: Record<string, string> = { ".githooks/pre-commit": "#!/bin/sh\n" + "./r.sh\n".repeat(140_000) }
     const longRef: Record<string, string> = { ".githooks/pre-commit": "#!/bin/sh\n./" + "a/".repeat(500_000) + "r.sh\n" }
+    const longName: Record<string, string> = { ".githooks/pre-commit": "#!/bin/sh\n./" + "A".repeat(1_000_000) + ".sh\n" }
     for (let i = 0; i < 1000; i++) {
-      repeated[`f0/d${i}/.git/config`] = "[core]\n\thooksPath = ../../.githooks\n"
-      longRef[`f0/d${i}/.git/config`] = "[core]\n\thooksPath = ../../.githooks\n"
+      for (const files of [repeated, longRef, longName]) {
+        files[`f0/d${i}/.git/config`] = "[core]\n\thooksPath = ../../.githooks\n"
+      }
     }
     // 10 repos 3,000 folders deep share the same hook.
     const deeper: Record<string, string> = { ".githooks/pre-commit": hook }
@@ -751,6 +754,7 @@ describe("scanFileTree — local/archive .git/hooks and .git/config inspection",
     expect(await time(same, "archive")).toBeLessThan(5000)
     expect(await time(repeated, "archive")).toBeLessThan(5000)
     expect(await time(longRef, "archive")).toBeLessThan(5000)
+    expect(await time(longName, "archive")).toBeLessThan(5000)
     expect(await time(extFiles, "archive", extLinks)).toBeLessThan(5000)
     expect(await time(extFiles, "github")).toBeLessThan(5000)
   })
