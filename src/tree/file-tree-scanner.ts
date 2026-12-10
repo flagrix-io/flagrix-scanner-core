@@ -3221,19 +3221,14 @@ export async function scanFileTree(
             patternsMatched += postinstallFindings.length
           }
           const parsedHooks = readInstallHooks(content, manifestPath)
-          if (source.kind !== "github") {
-            for (const hookEntry of parsedHooks) {
-              hookEntry.targets = hookEntry.targets.map((target) => {
-                const direct = blobsByPath.get(target)
-                if (direct) return direct.path
-                const sym = resolveSymlinkPath(target)
-                if (sym.external) return target
-                const resolved =
-                  blobsByPath.get(sym.resolved) ??
-                  canonicalBlob(sym.resolved)
-                return resolved ? resolved.path : target
-              })
-            }
+          for (const hookEntry of parsedHooks) {
+            hookEntry.targets = hookEntry.targets.map((target) => {
+              for (const suffix of IMPORT_EXTENSIONS) {
+                const item = findBlob(target + suffix, manifestPath)
+                if (item) return item.path
+              }
+              return target
+            })
           }
           for (const hookEntry of parsedHooks) {
             for (const target of hookEntry.targets) {
@@ -4022,22 +4017,22 @@ const PM_BUILTIN_SUBCOMMANDS = new Set([
 ])
 
 const PACKAGE_SCRIPT_REF = new RegExp(
-  String.raw`${CMD_WORD_START}(?:npm${SAME_LINE_GAP}run(?:-script)?|(?:pnpm|yarn)(?:${SAME_LINE_GAP}run)?)${SAME_LINE_GAP}([A-Za-z0-9:._-]+)`,
+  String.raw`${CMD_WORD_START}(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
   "g"
 )
 
-/**
- * Extract `package.json` script names invoked from a shell hook via
- * `npm run <name>`, `pnpm [run] <name>`, or `yarn [run] <name>`.
- */
+/** Script names invoked by package managers, including npm's script aliases. */
 function extractPackageScriptRefs(content: string): string[] {
   const cleaned = stripShellCommentLines(content)
   const names = new Set<string>()
   for (const match of cleaned.matchAll(PACKAGE_SCRIPT_REF)) {
-    const name = match[1]!
-    if (!name.startsWith("-") && !PM_BUILTIN_SUBCOMMANDS.has(name)) {
-      names.add(name)
-    }
+    const name = match[4]!
+    const explicit = !!match[2]
+    const manager = match[1] ?? match[3]
+    if (name.startsWith("-")) continue
+    if (!explicit && manager === "npm" && !["test", "start", "stop", "restart"].includes(name)) continue
+    if (!explicit && PM_BUILTIN_SUBCOMMANDS.has(name)) continue
+    names.add(name)
   }
   return [...names]
 }
@@ -4107,12 +4102,25 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
   for (const hook of INSTALL_HOOK_NAMES) {
     const command = scripts[hook]
     if (typeof command !== "string" || command.trim() === "") continue
-    hooks.push({
-      manifest,
-      hook,
-      command,
-      targets: extractCommandTargetsWithMode(command, manifest, false, undefined, false),
-    })
+    const targets = new Set<string>()
+    const seen = new Set<string>([hook])
+    const pending = [{ name: hook as string, depth: 0 }]
+    for (let cursor = 0; cursor < pending.length; cursor++) {
+      const { name, depth } = pending[cursor]!
+      const script = Object.hasOwn(scripts, name) ? scripts[name] : undefined
+      if (typeof script !== "string") continue
+      for (const target of extractCommandTargetsWithMode(script, manifest, false, undefined, false)) {
+        targets.add(target)
+      }
+      if (depth < 32) {
+        for (const ref of extractPackageScriptRefs(script)) {
+          if (seen.has(ref)) continue
+          seen.add(ref)
+          pending.push({ name: ref, depth: depth + 1 })
+        }
+      }
+    }
+    hooks.push({ manifest, hook, command, targets: [...targets] })
   }
   return hooks
 }

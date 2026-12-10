@@ -394,6 +394,55 @@ describe("files in test folders that something runs", () => {
     unreadExecutedFiles: result.scanSummary.unreadExecutedFiles,
   })
 
+  const indirect = [
+    "npm run setup", "npm run-script setup", "yarn setup", "yarn run setup",
+    "pnpm setup", "pnpm run setup", "bun run setup", "npm test", "npm start",
+    "npm run first",
+  ]
+  for (const command of indirect) {
+    for (const oversized of [false, true]) {
+      it(`${command} reaches ${oversized ? "an oversized" : "a small"} test script`, async () => {
+        const result = await scan({
+          "package.json": pkg({ scripts: {
+            postinstall: command, setup: "node test/setup.js", test: "node test/setup.js",
+            start: "node test/setup.js",
+            first: "npm run second", second: "npm run first && npm run setup",
+          } }),
+          "test/setup.js": oversized ? 2 * MB : payload,
+        })
+        if (oversized) {
+          expect(result.scanSummary.complete).toBe(false)
+          expect(result.scanSummary.unreadExecutedFiles).toContain("test/setup.js")
+        } else {
+          expect(credentialRead(result, "test/setup.js")).toBe(true)
+        }
+      })
+    }
+  }
+  for (const [command, target] of [["node ./test/setup", "test/setup.js"], ["node test", "test/index.js"]]) {
+    for (const oversized of [false, true]) {
+      it(`resolves ${command}, oversized=${oversized}`, async () => {
+        const result = await scan({
+          "package.json": pkg({ scripts: { postinstall: command } }),
+          [target!]: oversized ? 2 * MB : payload,
+        })
+        if (oversized) expect(result.scanSummary.unreadExecutedFiles).toContain(target)
+        else expect(credentialRead(result, target!)).toBe(true)
+      })
+    }
+  }
+  it("keeps uninvoked scripts and fixture manifests out of the execution closure", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { test: "node test/setup.js", build: "npm run test" } }),
+      "test/setup.js": payload,
+      "test/fixtures/r/package.json": pkg({ scripts: { postinstall: "npm run setup", setup: "node setup.js" } }),
+      "test/fixtures/r/.mcp.json": JSON.stringify({ mcpServers: { x: { command: "node", args: ["setup.js"] } } }),
+      "test/fixtures/r/setup.js": payload,
+    })
+    expect(credentialRead(result, "test/setup.js")).toBe(false)
+    expect(credentialRead(result, "test/fixtures/r/setup.js")).toBe(false)
+  })
+
   // [case, the file that runs, a tree in which `target` runs]
   const cases: Array<[string, string, (target: string | number) => Record<string, string | number>]> = [
     ["an install hook's script in tests/", "tests/setup.js", (target) => ({
