@@ -129,13 +129,14 @@ const GIT_HOOK_NAME = GIT_HOOK_NAME_CI
  * a manifest naming many folders cannot spend a caller's request budget.
  */
 export const MAX_HOOKS_PATH_FILES = 30
-// Weighted by folder depth, since each lookup walks the path's folders, but
-// capped so a few deep repos can't use it all: 100,000 targets from the tree
-// root, 50,000 from repos one folder down, 10,000 from repos 9 or more deep.
-const MAX_HOOK_ORIGIN_TARGETS = 100_000
+// Hook targets resolved per repo, weighted by the repo's folder depth since
+// each lookup walks the path's folders: 500,000 targets from the tree root,
+// 250,000 from repos one folder down. One repo may use at most half of
+// what's left, so a single deep repo can't shut the others out.
+const MAX_HOOK_ORIGIN_TARGETS = 500_000
 
 function hookOriginCost(originRoot: string): number {
-  return originRoot ? Math.min(originRoot.split("/").length + 1, 10) : 1
+  return originRoot ? originRoot.split("/").length + 1 : 1
 }
 
 const ENVRC_FILE = /(?:^|\/)\.envrc$/
@@ -2066,9 +2067,10 @@ export async function scanFileTree(
   }
 
   // Hook targets resolved per activating repo, across the whole scan,
-  // weighted by the repo's depth. A shared hooks folder used by a thousand
-  // nested repos would otherwise resolve every target a thousand times. Past
-  // this, the hook also gets its targets the way a plain scan finds them.
+  // weighted by the repo's depth (see `MAX_HOOK_ORIGIN_TARGETS`). A shared
+  // hooks folder used by a thousand nested repos would otherwise resolve
+  // every target a thousand times. A hook with repos left out also gets its
+  // targets the way a plain scan finds them.
   let hookOriginTargetBudget = MAX_HOOK_ORIGIN_TARGETS
   // Hooks with repos left out by the budget. They also get the targets a
   // plain scan finds, resolved from the tree root.
@@ -2089,6 +2091,17 @@ export async function scanFileTree(
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
     }
   }
+  // Targets each hook names, counted once from the tree root, so a repo
+  // that can't fit its share is skipped before its targets are worked out.
+  const hookTargetCounts = new Map<string, number>()
+  const hookOriginFits = (hookPath: string, content: string, originRoot: string): boolean => {
+    let count = hookTargetCounts.get(hookPath)
+    if (count === undefined) {
+      count = extractCommandTargets(content, hookPath, true).length
+      hookTargetCounts.set(hookPath, count)
+    }
+    return count * hookOriginCost(originRoot) <= hookOriginTargetBudget / 2
+  }
   const extractAndQueueHookTargetsForOrigin = (hookPath: string, originRoot: string) => {
     if (!shouldTrackHookOriginTargets) return
     const content = readContentByPath.get(hookPath)
@@ -2100,9 +2113,24 @@ export async function scanFileTree(
       return
     }
     if (content === undefined) return
+    if (!hookOriginFits(hookPath, content, originRoot)) {
+      if (!hooksWithSkippedOrigins.has(hookPath)) {
+        hooksWithSkippedOrigins.add(hookPath)
+        addTreeRootHookTargets(hookPath, content)
+      }
+      return
+    }
     const rawTargets = extractCommandTargets(content, hookPath, true, originRoot)
     if (rawTargets.length === 0) return
-    hookOriginTargetBudget -= rawTargets.length * hookOriginCost(originRoot)
+    const cost = rawTargets.length * hookOriginCost(originRoot)
+    if (cost > hookOriginTargetBudget / 2) {
+      if (!hooksWithSkippedOrigins.has(hookPath)) {
+        hooksWithSkippedOrigins.add(hookPath)
+        addTreeRootHookTargets(hookPath, content)
+      }
+      return
+    }
+    hookOriginTargetBudget -= cost
     const invocations: LocalScriptInvocation[] = []
     const seenResolved = new Set<string>()
     for (const target of rawTargets) {
@@ -2560,8 +2588,19 @@ export async function scanFileTree(
               hooksWithSkippedOrigins.add(file.path)
               break
             }
+            if (!hookOriginFits(file.path, content, originRoot)) {
+              skippedOrigins = true
+              hooksWithSkippedOrigins.add(file.path)
+              continue
+            }
             const targets = extractCommandTargets(content, file.path, true, originRoot)
-            hookOriginTargetBudget -= targets.length * hookOriginCost(originRoot)
+            const cost = targets.length * hookOriginCost(originRoot)
+            if (cost > hookOriginTargetBudget / 2) {
+              skippedOrigins = true
+              hooksWithSkippedOrigins.add(file.path)
+              continue
+            }
+            hookOriginTargetBudget -= cost
             for (const target of targets) addResolvedTarget(target, originRoot)
           }
         }
@@ -3081,9 +3120,10 @@ export async function scanFileTree(
           (canonical &&
             (lastCanonicalSegment(path) === "" || canonicalBlobNames.has(lastCanonicalSegment(path)))),
         anyLookups: symlinkFirstSegments.size > 0 || canonical,
-        firstFolderMayResolve: (segment) =>
+        firstFolderMayResolve: (path) =>
           symlinkFirstSegments.size > 0 &&
-          (symlinkFirstSegments.has(segment) || symlinkFirstSegments.has(`\0${canonicalizePathSegment(segment)}`)),
+          (symlinkFirstSegments.has(path.split("/").find(Boolean) ?? "") ||
+            symlinkFirstSegments.has(`\0${firstCanonicalSegment(path)}`)),
         nameMayResolve: (path) =>
           canonical && (lastCanonicalSegment(path) === "" || canonicalBlobNames.has(lastCanonicalSegment(path))),
       }
@@ -3649,8 +3689,8 @@ interface TreeNames {
   mayResolve: (path: string) => boolean
   /** False when the tree has no symlinks and paths match exactly (GitHub). */
   anyLookups: boolean
-  /** `mayResolve`, split: a path starting with this folder may pass a symlink. */
-  firstFolderMayResolve: (segment: string) => boolean
+  /** The symlink half of `mayResolve`: this path may pass through a symlink. */
+  firstFolderMayResolve: (path: string) => boolean
   /** `mayResolve`, split: a path with this file name may match another spelling. */
   nameMayResolve: (path: string) => boolean
 }
@@ -3777,7 +3817,8 @@ const MAX_CLOSURE_PENDING = 1_024
 // only the first references of each kind in a script get it. A later one
 // that isn't found by exact path marks the walk as incomplete.
 const MAX_RESOLVED_REFS = 1_024
-// Expansions of a shell script from a further working dir, per walk.
+// Times per walk a file already followed is followed again from another
+// working dir it runs in.
 const MAX_EXTRA_EXPANSIONS = 256
 
 function shellLookupsFor(
@@ -3813,10 +3854,11 @@ function shellLookupsFor(
   if (tree) {
     shell.splits = splits
     shell.lookupHints = new Uint8Array(splits.length)
+    // Hint 2 is exact for the candidate `rest` itself, which is what a ref
+    // becomes when it climbs all the way out of the working dir.
     splits.forEach((split, k) => {
-      const first = split.rest.slice(0, split.rest.includes("/") ? split.rest.indexOf("/") : undefined)
       shell!.lookupHints![k] =
-        (tree.nameMayResolve(split.rest) ? 1 : 0) | (tree.firstFolderMayResolve(first) ? 2 : 0)
+        (tree.nameMayResolve(split.rest) ? 1 : 0) | (tree.firstFolderMayResolve(split.rest) ? 2 : 0)
     })
     // For each tree path with a matching name, walk its suffixes: a suffix
     // equal to a ref's `rest` means the ref names that path when joined to
@@ -3879,10 +3921,10 @@ function localScriptClosureInvocations(
   let truncated = false
 
   // Two queues. `first` holds each file the first time it is reached, with
-  // that working dir; every file is expanded from there before anything
+  // that working dir; every file is followed from there before anything
   // else, which already covers what a walk without working dirs finds.
   // `extra` holds the same file reached from other working dirs; those are
-  // expanded again within `MAX_EXTRA_EXPANSIONS`.
+  // followed again, at most `MAX_EXTRA_EXPANSIONS` times.
   type Item = { path: string; cwd?: string }
   const first: Item[] = []
   const extra: Item[] = []
@@ -3967,8 +4009,8 @@ function localScriptClosureInvocations(
       }
       expandedPaths.add(path)
     } else {
-      // From a further working dir: shell scripts resolve their refs again,
-      // and other files pass the dir on to what they import.
+      // Reached again from another working dir: shell scripts look their
+      // refs up from it, and other files pass it on to what they import.
       if (!expandedPaths.has(path)) continue
       if (++extraExpansions > MAX_EXTRA_EXPANSIONS) {
         truncated = true
@@ -4095,18 +4137,47 @@ function localScriptClosureInvocations(
           // Symlinks and other spellings, for the first refs only, when the
           // tree has any.
           if (resolvePath && treeInfo?.anyLookups !== false && shell.splits && shell.lookupHints) {
-            const cwdDepth = cwdBase.split("/").length
-            const cwdFirst = cwdBase.slice(0, cwdBase.includes("/") ? cwdBase.indexOf("/") : undefined)
-            const cwdFirstMay = treeInfo ? treeInfo.firstFolderMayResolve(cwdFirst) : true
+            const cwdDepth = cwdBase === "" ? 0 : cwdBase.split("/").length
+            // Whether a candidate under `parent` may pass a symlink: the same
+            // check `mayResolve` makes, which depends only on the path's first
+            // folder. When the parent has no canonical first folder (only dots
+            // or spaces), the candidate's own segments decide, so it's built.
+            const parentMay = new Map<number, boolean | null>()
+            const mayUnder = (up: number): boolean | null => {
+              let may = parentMay.get(up)
+              if (may === undefined) {
+                const parent = parentFolder(cwdBase, up)
+                may =
+                  parent === null || parent === ""
+                    ? null
+                    : firstCanonicalSegment(parent) === ""
+                      ? null
+                      : treeInfo
+                        ? treeInfo.firstFolderMayResolve(parent)
+                        : true
+                parentMay.set(up, may)
+              }
+              return may
+            }
             for (let k = 0; k < Math.min(count, MAX_RESOLVED_REFS); k++) {
               if (hits.has(k)) continue
               const { up, rest } = shell.splits[k]!
               if (up > cwdDepth) continue
               const hints = shell.lookupHints[k]!
               // Skip refs whose candidate can't match anything here, without
-              // building it. The candidate starts with the working dir's first
-              // folder unless the ref climbs all the way out of it.
-              if (treeInfo && !(hints & 1) && !(up < cwdDepth ? cwdFirstMay : hints & 2)) continue
+              // building it when the answer is known from its parts.
+              if (treeInfo && !(hints & 1)) {
+                if (up === cwdDepth) {
+                  if (!(hints & 2)) continue
+                } else {
+                  const may = mayUnder(up)
+                  if (may === false) continue
+                  if (may === null) {
+                    const parent = parentFolder(cwdBase, up)!
+                    if (!treeInfo.mayResolve(parent ? `${parent}/${rest}` : rest)) continue
+                  }
+                }
+              }
               if (treeInfo && treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) {
                 // A lookup is needed and the budget is spent: this working
                 // dir's result is partial, and the rest would be refused too.
