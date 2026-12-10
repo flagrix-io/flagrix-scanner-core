@@ -4,6 +4,7 @@
  */
 
 import { canonicalizePathSegment, canonicalizeRelPath } from "./git-paths.js"
+import { trimTrailing } from "./text.js"
 
 export interface ProjectRootMatchOptions {
   /** Keep literal backslashes in root names (for POSIX local/GitHub paths). */
@@ -44,7 +45,7 @@ export function normalizeProjectRoot(
   let path = preserveExactPaths ? raw : raw.replace(/\\/g, "/")
   if (!path || path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return null
   while (path.startsWith("./")) path = path.slice(2)
-  path = path.replace(/\/+$/, "")
+  path = trimTrailing(path, "/")
   if (!path || path === ".") return null
 
   const segs: string[] = []

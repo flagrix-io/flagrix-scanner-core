@@ -121,6 +121,7 @@ export type SkipReason =
   | "too-large" // eligible, but blob exceeds the size limit
   | "fetch-failed" // selected, but the contents API request failed
   | "rate-limited" // selected, but the GitHub request budget ran out first
+  | "path-too-long" // archive/tree/local path over MAX_TREE_PATH_LENGTH or MAX_TREE_PATH_SEGMENT_LENGTH; listed shortened
 
 export interface SkippedFile {
   path: string

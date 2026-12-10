@@ -58,6 +58,8 @@ export {
   extractGitConfigCommandTargets,
   extractGitConfigIncludes,
   extractGitFileTarget,
+  MAX_TREE_PATH_LENGTH,
+  MAX_TREE_PATH_SEGMENT_LENGTH,
 } from "./tree/file-tree-scanner.js"
 export type { PlannedTreeSelection, PlanTreeSelectionOptions } from "./tree/file-tree-scanner.js"
 export { createProjectRootIndex } from "./utils/project-roots.js"
