@@ -2299,17 +2299,79 @@ export async function scanFileTree(
     )
   }
 
-  // Shell interpreters open the exact operand. Only runtime targets get
-  // the source-file extension lookup used by local imports.
+  const nodeMetadata = new Map<string, string>()
+  const runtimeOperands = new Map<string, Map<string, boolean>>()
+  const runtimeTargetsOf = (command: string, base: string): Map<string, boolean> => {
+    let raw = runtimeOperands.get(command)
+    if (!raw) {
+      raw = new Map<string, boolean>()
+      for (const segment of shellCommandSegments(command)) {
+        const text = shellCommandText(segment)
+        for (const match of text.matchAll(RUNTIME_INVOCATION)) {
+          if (match.index !== 0 || INLINE_CODE_FLAG.test(match[1]!)) continue
+          raw.set(match[2]!, /^(?:node|nodejs)\s/.test(match[0]))
+        }
+      }
+      runtimeOperands.set(command, raw)
+    }
+    const targets = new Map<string, boolean>()
+    for (const [operand, isNode] of raw) {
+      const path = resolveRepoPath(base, operand)
+      if (path) targets.set(path, isNode)
+    }
+    return targets
+  }
+  const nodeFile = (target: string, sourceFile: string) => {
+    for (const suffix of ["", ".js", ".json", ".node"]) {
+      const item = findBlob(target + suffix, sourceFile)
+      if (item) return item
+    }
+    return undefined
+  }
+  const nodeEntry = (target: string, sourceFile: string) => {
+    const file = nodeFile(target, sourceFile)
+    if (file) return file
+    const metadata = nodeMetadata.get(target)
+    if (metadata !== undefined) {
+      try {
+        const main = (JSON.parse(metadata) as { main?: unknown }).main
+        if (typeof main === "string" && main !== "") {
+          const path = resolveRepoPath(target, main)
+          if (path) {
+            const entry = nodeFile(path, sourceFile) ?? nodeFile(`${path}/index`, sourceFile)
+            if (entry) return entry
+          }
+        }
+      } catch { return undefined }
+    }
+    return nodeFile(`${target}/index`, sourceFile)
+  }
+  // Read only directory manifests needed by a Node entry point. The normal
+  // queue still accounts for the read and analyzes the manifest as data.
+  const prepareScriptTargets = async (command: string, sourceFile: string, base: string) => {
+    for (const [target, isNode] of runtimeTargetsOf(command, base)) {
+      if (!isNode || nodeFile(target, sourceFile) || nodeMetadata.has(target)) continue
+      const manifest = findBlob(`${target}/package.json`, sourceFile)
+      if (!manifest) continue
+      if (manifest.size !== undefined && manifest.size > MAX_FILE_SIZE_BYTES) {
+        unreadExecuted.add(manifest.path)
+        continue
+      }
+      const read = await readEntry(manifest)
+      if (read.state === "read") nodeMetadata.set(target, read.content)
+      if (!queued.has(manifest.path)) {
+        unskip(manifest.path)
+        queued.add(manifest.path)
+        filesToScan.push(manifest)
+      }
+    }
+  }
+  // Only runtime operands get extension lookup. Shell operands stay exact.
   const resolveScriptTargets = (command: string, sourceFile: string, base: string, selectedTargets?: string[]): string[] => {
     const targets = selectedTargets ?? extractCommandTargetsWithMode(command, sourceFile, isGitHook(sourceFile), base, false)
-    const runtimeTargets = new Set<string>()
-    for (const match of command.matchAll(RUNTIME_INVOCATION)) {
-      if (INLINE_CODE_FLAG.test(match[1]!)) continue
-      const path = resolveRepoPath(base, match[2]!)
-      if (path) runtimeTargets.add(path)
-    }
+    const runtimeTargets = runtimeTargetsOf(command, base)
     return targets.map((target) => {
+      if (runtimeTargets.get(target) === true) return nodeEntry(target, sourceFile)?.path ?? target
       for (const suffix of runtimeTargets.has(target) ? IMPORT_EXTENSIONS : [""]) {
         const item = findBlob(target + suffix, sourceFile)
         if (item) return item.path
@@ -2385,7 +2447,7 @@ export async function scanFileTree(
   const installHooks: InstallHook[] = []
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
-  const gitHookScriptRefs: Array<{ sourceFile: string; scriptNames: string[] }> = []
+  const gitHookScriptRefs: Array<{ sourceFile: string; command: string; scriptNames: string[] }> = []
   interface RootPackageManifest {
     manifestPath: string
     dir: string
@@ -2425,6 +2487,8 @@ export async function scanFileTree(
     { item: NormalizedTreeEntry; read: FileRead; findings: GitHubFinding[]; patterns: number }
   >()
   const reanalysis: Array<{ item: NormalizedTreeEntry; read: FileRead }> = []
+  const supersededFindings = new Set<GitHubFinding>()
+  const supersededContents = new Set<string>()
   const markRunTarget = (path: string) => {
     if (!isPathTest(path) || runTargets.has(path)) return
     runTargets.add(path)
@@ -2433,13 +2497,9 @@ export async function scanFileTree(
     // Read as a test before anything was found to run it: drop what that
     // pass found and analyze the file again.
     analyzedAsTest.delete(path)
-    const dropped = new Set(earlier.findings)
-    for (let index = findings.length - 1; index >= 0; index--) {
-      if (dropped.has(findings[index]!)) findings.splice(index, 1)
-    }
+    for (const finding of earlier.findings) supersededFindings.add(finding)
     patternsMatched -= earlier.patterns
-    const contentIndex = fileContents.findIndex((file) => file.path === path)
-    if (contentIndex !== -1) fileContents.splice(contentIndex, 1)
+    supersededContents.add(path)
     reanalysis.push({ item: earlier.item, read: earlier.read })
   }
   // A target `sourceFile` runs: counted as run when the source isn't a
@@ -2746,8 +2806,15 @@ export async function scanFileTree(
   const declaredDependencies: DeclaredDependency[] = []
   const localPackageNames = new Set<string>()
 
-  const readEntry = (file: NormalizedTreeEntry): Promise<FileRead> =>
-    invokeReader(file, readFile)
+  const entryReads = new Map<string, Promise<FileRead>>()
+  const readEntry = (file: NormalizedTreeEntry): Promise<FileRead> => {
+    let read = entryReads.get(file.path)
+    if (!read) {
+      read = invokeReader(file, readFile)
+      entryReads.set(file.path, read)
+    }
+    return read
+  }
 
   /**
    * Analyze a Git config file's contents (`.git/config`, `.git/config.worktree`,
@@ -3058,6 +3125,7 @@ export async function scanFileTree(
         queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path))
       }
       if (hook) {
+        await prepareScriptTargets(content, file.path, isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : "")
         const origins = hooksPathRoots.get(file.path)
         const hasTrackedOrigins =
           shouldTrackHookOriginTargets && origins !== undefined && origins.size > 0
@@ -3068,6 +3136,7 @@ export async function scanFileTree(
               skippedOrigins = true
               continue
             }
+            await prepareScriptTargets(content, file.path, originRoot)
             for (const target of resolveScriptTargets(content, file.path, originRoot,
               hookTargetsForOrigin(hookRefsFor(file.path, content).refs, originRoot))) {
               addResolvedTarget(target, originRoot)
@@ -3092,7 +3161,7 @@ export async function scanFileTree(
             mergeLocalScriptEntry(gitHookEntries, file.path, invocations)
           }
           const scriptNames = extractPackageScriptRefs(content)
-          if (scriptNames.length > 0) gitHookScriptRefs.push({ sourceFile: file.path, scriptNames })
+          if (scriptNames.length > 0) gitHookScriptRefs.push({ sourceFile: file.path, command: content, scriptNames })
         } else if (
           invocations.length > 0 &&
           MCP_CONFIG_FILE.test(fileMatchPath) &&
@@ -3240,8 +3309,12 @@ export async function scanFileTree(
             findings.push(...postinstallFindings)
             patternsMatched += postinstallFindings.length
           }
+          const manifestBase = defaultConfigBaseDir(manifestPath)
+          const commands = new Set<string>()
+          readInstallHooks(content, manifestPath, (command) => { commands.add(command); return [] })
+          for (const command of commands) await prepareScriptTargets(command, manifestPath, manifestBase)
           const parsedHooks = readInstallHooks(content, manifestPath, (command) =>
-            resolveScriptTargets(command, manifestPath, defaultConfigBaseDir(manifestPath)))
+            resolveScriptTargets(command, manifestPath, manifestBase))
           for (const hookEntry of parsedHooks) {
             for (const target of hookEntry.targets) {
               if (blobsByPath.has(target)) markRunTarget(target)
@@ -3450,7 +3523,17 @@ export async function scanFileTree(
     }
     const drainQueue = async () => {
       while (cursor < filesToScan.length || reanalysis.length > 0) {
-        for (const { item, read } of reanalysis.splice(0)) await analyzeAndNote(item, read, true)
+        if (reanalysis.length > 0) {
+          let keep = 0
+          for (const finding of findings) if (!supersededFindings.has(finding)) findings[keep++] = finding
+          findings.length = keep
+          keep = 0
+          for (const file of fileContents) if (!supersededContents.has(file.path)) fileContents[keep++] = file
+          fileContents.length = keep
+          supersededFindings.clear()
+          supersededContents.clear()
+          for (const { item, read } of reanalysis.splice(0)) await analyzeAndNote(item, read, true)
+        }
         const generation = filesToScan.slice(cursor)
         cursor = filesToScan.length
         const reads = await mapPool(generation, concurrency, readEntry)
@@ -3507,7 +3590,8 @@ export async function scanFileTree(
         const resolvedInvocations: LocalScriptInvocation[] = []
         const seenInv = new Set<string>()
         for (const manifest of matchingManifests.values()) {
-          for (const cmd of packageScriptCommands(ref.scriptNames, manifest.scripts)) {
+          for (const cmd of packageScriptCommands(extractPackageScriptRefs(ref.command, manifest.scripts), manifest.scripts)) {
+            await prepareScriptTargets(cmd, manifest.manifestPath, manifest.dir)
             for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
               const item = findBlob(target, ref.sourceFile)
               const resolvedPath = item ? item.path : target
@@ -4052,25 +4136,37 @@ function shellCommandSegments(content: string): string[] {
   return parts
 }
 
+function shellCommandText(segment: string): string {
+  // Skip shell control words and assignments before the command. Quoted
+  // assignment values stay together, so MODE="local build" works too.
+  const prefix = /^\s*(?:(?:if|elif|then|else|while|until|do|exec|command|!)\s+|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"']|"[^"]*"|'[^']*')*\s+)/
+  let rest = segment
+  for (;;) {
+    const match = prefix.exec(rest)
+    if (!match) return rest.trimStart()
+    rest = rest.slice(match[0].length)
+  }
+}
+
 const PACKAGE_SCRIPT_REF = new RegExp(
-  String.raw`^\s*(?:(?:then|do|exec|command)\s+)*(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
+  String.raw`^(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
   "g"
 )
 
 /** Script names invoked by package managers, including npm's script aliases. */
-function extractPackageScriptRefs(content: string): string[] {
+function extractPackageScriptRefs(content: string, scripts?: ReadonlyMap<string, string>): string[] {
   const names = new Set<string>()
   for (const segment of shellCommandSegments(content)) {
-    const match = new RegExp(PACKAGE_SCRIPT_REF.source).exec(segment)
+    const match = new RegExp(PACKAGE_SCRIPT_REF.source).exec(shellCommandText(segment))
     if (!match) continue
     const name = match[4]!
     const explicit = !!match[2]
     const manager = match[1] ?? match[3]
     if (name.startsWith("-")) continue
     if (!explicit && manager === "npm" && !["test", "start", "stop", "restart"].includes(name)) continue
-    if (!explicit && (PM_BUILTIN_SUBCOMMANDS.has(name) || (manager === "pnpm" && name === "setup"))) continue
+    if (!explicit && (PM_BUILTIN_SUBCOMMANDS.has(name) || (manager === "pnpm" && ["setup", "root", "bin", "env", "fetch", "deploy"].includes(name)))) continue
     names.add(name)
-    if (manager === "npm") {
+    if (manager === "npm" && scripts?.has(name)) {
       names.add(`pre${name}`)
       names.add(`post${name}`)
     }
@@ -4142,7 +4238,7 @@ function packageScriptCommands(names: string[], scripts: ReadonlyMap<string, str
     if (script === undefined) continue
     commands.push(script)
     if (depth >= 32) continue
-    for (const ref of extractPackageScriptRefs(script)) {
+    for (const ref of extractPackageScriptRefs(script, scripts)) {
       if (seen.has(ref)) continue
       seen.add(ref)
       pending.push({ name: ref, depth: depth + 1 })

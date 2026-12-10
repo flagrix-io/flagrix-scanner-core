@@ -394,6 +394,30 @@ describe("files in test folders that something runs", () => {
     unreadExecutedFiles: result.scanSummary.unreadExecutedFiles,
   })
 
+  it.each(["MODE=local npm run demo", "if npm run demo; then echo done; fi"])("follows shell command position %s", async (command) => {
+    const result = await scan({ "package.json": pkg({ scripts: { postinstall: command, demo: "node test/setup.js" } }), "test/setup.js": 2 * MB })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("test/setup.js")
+  })
+  it.each([['npm run absent', { preabsent: 'node test/setup.js' }], ['echo "node test/setup"', {}]])("does not run %s", async (command, scripts) => {
+    const result = await scan({ "package.json": pkg({ scripts: { ...scripts, postinstall: command } }), "test/setup.js": 2 * MB })
+    expect(result.scanSummary.unreadExecutedFiles ?? []).not.toContain("test/setup.js")
+  })
+  it("resolves a Node directory main entry", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "node tests/task" } }),
+      "tests/task/package.json": JSON.stringify({ main: "entry.cjs" }),
+      "tests/task/entry.cjs": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/entry.cjs")
+  })
+  it("uses Node's directory index before a sibling mjs file", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "node tests/task" } }),
+      "tests/task.mjs": "// inert", "tests/task/index.js": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/index.js")
+  })
+
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
     ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
     ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],
