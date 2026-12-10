@@ -394,9 +394,39 @@ describe("files in test folders that something runs", () => {
     unreadExecutedFiles: result.scanSummary.unreadExecutedFiles,
   })
 
+  const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
+    ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
+    ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],
+    ["git script chain", { first: "npm run second", second: "node test/setup.js" }, "npm run first", true],
+    ["git extensionless", {}, "node test/setup", true],
+    ["pnpm builtin", { postinstall: "pnpm setup", setup: "node test/setup.js" }, undefined, false],
+    ["quoted output", { postinstall: 'echo "npm run demo"', demo: "node test/setup.js" }, undefined, false],
+    ["invocation after output", { postinstall: 'echo "npm run absent" && npm run demo', demo: "node test/setup.js" }, undefined, true],
+    ["shell exact operand", { postinstall: "sh test/setup" }, undefined, false],
+  ]
+  for (const [name, scripts, gitHook, runs] of scriptExecutionCases) {
+    it(`package script execution: ${name}`, async () => {
+      const files: Record<string, string | number> = {
+        "package.json": pkg({ scripts }), "test/setup.js": 2 * MB,
+      }
+      if (gitHook) files[".husky/pre-commit"] = gitHook
+      const result = await scan(files)
+      expect(result.scanSummary.unreadExecutedFiles?.includes("test/setup.js") ?? false).toBe(runs)
+    })
+  }
+
+  it("resolves runtime targets relative to a custom hooksPath origin", async () => {
+    const result = await scan({
+      "project/package.json": pkg({ scripts: { prepare: "git config core.hooksPath ../hooks" } }),
+      "hooks/pre-commit": "node test/setup",
+      "project/test/setup.js": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("project/test/setup.js")
+  })
+
   const indirect = [
     "npm run setup", "npm run-script setup", "yarn setup", "yarn run setup",
-    "pnpm setup", "pnpm run setup", "bun run setup", "npm test", "npm start",
+    "pnpm custom", "pnpm run setup", "bun run setup", "npm test", "npm start",
     "npm run first",
   ]
   for (const command of indirect) {
@@ -404,7 +434,7 @@ describe("files in test folders that something runs", () => {
       it(`${command} reaches ${oversized ? "an oversized" : "a small"} test script`, async () => {
         const result = await scan({
           "package.json": pkg({ scripts: {
-            postinstall: command, setup: "node test/setup.js", test: "node test/setup.js",
+            postinstall: command, custom: "node test/setup.js", setup: "node test/setup.js", test: "node test/setup.js",
             start: "node test/setup.js",
             first: "npm run second", second: "npm run first && npm run setup",
           } }),

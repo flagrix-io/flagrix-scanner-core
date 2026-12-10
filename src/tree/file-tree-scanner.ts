@@ -2299,6 +2299,25 @@ export async function scanFileTree(
     )
   }
 
+  // Shell interpreters open the exact operand. Only runtime targets get
+  // the source-file extension lookup used by local imports.
+  const resolveScriptTargets = (command: string, sourceFile: string, base: string, selectedTargets?: string[]): string[] => {
+    const targets = selectedTargets ?? extractCommandTargetsWithMode(command, sourceFile, isGitHook(sourceFile), base, false)
+    const runtimeTargets = new Set<string>()
+    for (const match of command.matchAll(RUNTIME_INVOCATION)) {
+      if (INLINE_CODE_FLAG.test(match[1]!)) continue
+      const path = resolveRepoPath(base, match[2]!)
+      if (path) runtimeTargets.add(path)
+    }
+    return targets.map((target) => {
+      for (const suffix of runtimeTargets.has(target) ? IMPORT_EXTENSIONS : [""]) {
+        const item = findBlob(target + suffix, sourceFile)
+        if (item) return item.path
+      }
+      return target
+    })
+  }
+
   const queued = new Set(filesToScan.map((item) => item.path))
   const commandTargets = new Set<string>()
   // Hook files a package.json, `.git/config`, gitfile, or commondir
@@ -2510,7 +2529,7 @@ export async function scanFileTree(
   const addTreeRootHookTargets = (hookPath: string, content: string) => {
     const invocations: LocalScriptInvocation[] = []
     const seen = new Set<string>()
-    for (const target of extractCommandTargets(content, hookPath, true)) {
+    for (const target of resolveScriptTargets(content, hookPath, "")) {
       const item = findBlob(target, hookPath)
       const resolved = item ? item.path : target
       if (!seen.has(resolved)) {
@@ -2580,7 +2599,7 @@ export async function scanFileTree(
     if (rawTargets.length === 0) return
     const invocations: LocalScriptInvocation[] = []
     const seenResolved = new Set<string>()
-    for (const target of rawTargets) {
+    for (const target of resolveScriptTargets(content, hookPath, originRoot, rawTargets)) {
       const item = findBlob(target, hookPath)
       const resolved = item ? item.path : target
       if (!seenResolved.has(resolved)) {
@@ -3049,14 +3068,15 @@ export async function scanFileTree(
               skippedOrigins = true
               continue
             }
-            for (const target of hookTargetsForOrigin(hookRefsFor(file.path, content).refs, originRoot)) {
+            for (const target of resolveScriptTargets(content, file.path, originRoot,
+              hookTargetsForOrigin(hookRefsFor(file.path, content).refs, originRoot))) {
               addResolvedTarget(target, originRoot)
             }
           }
         }
         if (isGitHookFilePath(file.path) || !hasTrackedOrigins || skippedOrigins) {
           const defaultBase = isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : ""
-          for (const target of extractCommandTargets(content, file.path, true)) {
+          for (const target of resolveScriptTargets(content, file.path, defaultBase)) {
             addResolvedTarget(target, defaultBase)
           }
         }
@@ -3220,16 +3240,8 @@ export async function scanFileTree(
             findings.push(...postinstallFindings)
             patternsMatched += postinstallFindings.length
           }
-          const parsedHooks = readInstallHooks(content, manifestPath)
-          for (const hookEntry of parsedHooks) {
-            hookEntry.targets = hookEntry.targets.map((target) => {
-              for (const suffix of IMPORT_EXTENSIONS) {
-                const item = findBlob(target + suffix, manifestPath)
-                if (item) return item.path
-              }
-              return target
-            })
-          }
+          const parsedHooks = readInstallHooks(content, manifestPath, (command) =>
+            resolveScriptTargets(command, manifestPath, defaultConfigBaseDir(manifestPath)))
           for (const hookEntry of parsedHooks) {
             for (const target of hookEntry.targets) {
               if (blobsByPath.has(target)) markRunTarget(target)
@@ -3495,10 +3507,8 @@ export async function scanFileTree(
         const resolvedInvocations: LocalScriptInvocation[] = []
         const seenInv = new Set<string>()
         for (const manifest of matchingManifests.values()) {
-          for (const scriptName of ref.scriptNames) {
-            const cmd = manifest.scripts.get(scriptName)
-            if (!cmd) continue
-            for (const target of extractCommandTargets(cmd, manifest.manifestPath, true, manifest.dir)) {
+          for (const cmd of packageScriptCommands(ref.scriptNames, manifest.scripts)) {
+            for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
               const item = findBlob(target, ref.sourceFile)
               const resolvedPath = item ? item.path : target
               const key = `${manifest.dir}\0${resolvedPath}`
@@ -4016,23 +4026,54 @@ const PM_BUILTIN_SUBCOMMANDS = new Set([
   "ls", "why", "info", "view", "run", "help", "cache", "store", "prune", "dedupe",
 ])
 
+/** Shell command segments, keeping quoted arguments inside their command. */
+function shellCommandSegments(content: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let quote = ""
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]!
+    if (ch === "\\" && quote !== "'") { i++; continue }
+    if (quote) {
+      if (ch === quote) quote = ""
+      continue
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === "#" && (i === 0 || /\s/.test(content[i - 1]!))) {
+      parts.push(content.slice(start, i))
+      while (i < content.length && content[i] !== "\n") i++
+      start = i + 1
+    } else if (";|&\n()".includes(ch)) {
+      parts.push(content.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(content.slice(start))
+  return parts
+}
+
 const PACKAGE_SCRIPT_REF = new RegExp(
-  String.raw`${CMD_WORD_START}(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
+  String.raw`^\s*(?:(?:then|do|exec|command)\s+)*(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
   "g"
 )
 
 /** Script names invoked by package managers, including npm's script aliases. */
 function extractPackageScriptRefs(content: string): string[] {
-  const cleaned = stripShellCommentLines(content)
   const names = new Set<string>()
-  for (const match of cleaned.matchAll(PACKAGE_SCRIPT_REF)) {
+  for (const segment of shellCommandSegments(content)) {
+    const match = new RegExp(PACKAGE_SCRIPT_REF.source).exec(segment)
+    if (!match) continue
     const name = match[4]!
     const explicit = !!match[2]
     const manager = match[1] ?? match[3]
     if (name.startsWith("-")) continue
     if (!explicit && manager === "npm" && !["test", "start", "stop", "restart"].includes(name)) continue
-    if (!explicit && PM_BUILTIN_SUBCOMMANDS.has(name)) continue
+    if (!explicit && (PM_BUILTIN_SUBCOMMANDS.has(name) || (manager === "pnpm" && name === "setup"))) continue
     names.add(name)
+    if (manager === "npm") {
+      names.add(`pre${name}`)
+      names.add(`post${name}`)
+    }
   }
   return [...names]
 }
@@ -4091,7 +4132,30 @@ const MAX_INSTALL_HOOK_IMPORT_DEPTH = 3
  */
 const INSTALL_HOOK_SHAPE_RULES = new Set(["SUPPLY_CHAIN_PREINSTALL_SETUP_DROPPER"])
 
-export function readInstallHooks(content: string, manifest: string): InstallHook[] {
+function packageScriptCommands(names: string[], scripts: ReadonlyMap<string, string>): string[] {
+  const commands: string[] = []
+  const seen = new Set(names)
+  const pending = names.map((name) => ({ name, depth: 0 }))
+  for (let cursor = 0; cursor < pending.length; cursor++) {
+    const { name, depth } = pending[cursor]!
+    const script = scripts.get(name)
+    if (script === undefined) continue
+    commands.push(script)
+    if (depth >= 32) continue
+    for (const ref of extractPackageScriptRefs(script)) {
+      if (seen.has(ref)) continue
+      seen.add(ref)
+      pending.push({ name: ref, depth: depth + 1 })
+    }
+  }
+  return commands
+}
+
+export function readInstallHooks(
+  content: string,
+  manifest: string,
+  resolveTargets = (command: string) => extractCommandTargetsWithMode(command, manifest, false, undefined, false)
+): InstallHook[] {
   let scripts: Record<string, unknown>
   try {
     scripts = (JSON.parse(content) as { scripts?: Record<string, unknown> }).scripts ?? {}
@@ -4103,22 +4167,9 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
     const command = scripts[hook]
     if (typeof command !== "string" || command.trim() === "") continue
     const targets = new Set<string>()
-    const seen = new Set<string>([hook])
-    const pending = [{ name: hook as string, depth: 0 }]
-    for (let cursor = 0; cursor < pending.length; cursor++) {
-      const { name, depth } = pending[cursor]!
-      const script = Object.hasOwn(scripts, name) ? scripts[name] : undefined
-      if (typeof script !== "string") continue
-      for (const target of extractCommandTargetsWithMode(script, manifest, false, undefined, false)) {
-        targets.add(target)
-      }
-      if (depth < 32) {
-        for (const ref of extractPackageScriptRefs(script)) {
-          if (seen.has(ref)) continue
-          seen.add(ref)
-          pending.push({ name: ref, depth: depth + 1 })
-        }
-      }
+    const scriptMap = new Map(Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+    for (const script of packageScriptCommands([hook], scriptMap)) {
+      for (const target of resolveTargets(script)) targets.add(target)
     }
     hooks.push({ manifest, hook, command, targets: [...targets] })
   }
