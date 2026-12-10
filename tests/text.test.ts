@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { restAfterWhitespace, trimTrailing } from "../src/utils/text"
+import { quoteForDisplay, restAfterWhitespace, sliceWhole, trimTrailing } from "../src/utils/text"
 
 // Seeded, so a failure names an input that reproduces.
 function generator(seed: number) {
@@ -47,5 +47,34 @@ describe("text helpers match the regexes they replace", () => {
     expect(trimTrailing(`a${"/".repeat(200_000)}b`, "/")).toHaveLength(200_002)
     expect(restAfterWhitespace(`${" ".repeat(200_000)}x y`, 0, false)).toBeNull()
     expect(Date.now() - start).toBeLessThan(5000)
+  })
+})
+
+describe("sliceWhole", () => {
+  it("cuts at the limit, one earlier when that would split a surrogate pair", () => {
+    expect(sliceWhole("abc", 5)).toBe("abc")
+    expect(sliceWhole("abcdef", 3)).toBe("abc")
+    // U+1F600 is two UTF-16 units: a cut between them drops both.
+    expect(sliceWhole("ab\u{1F600}c", 3)).toBe("ab")
+    expect(sliceWhole("ab\u{1F600}c", 4)).toBe("ab\u{1F600}")
+    // A lone surrogate isn't half of a pair, so it's kept.
+    expect(sliceWhole("ab\ud83dc", 3)).toBe("ab\ud83d")
+    expect(sliceWhole("ab\ude00c", 3)).toBe("ab\ude00")
+  })
+})
+
+describe("quoteForDisplay", () => {
+  it("quotes text as JSON, with controls, separators and format characters as \\uXXXX", () => {
+    expect(quoteForDisplay("src/a b.js")).toBe('"src/a b.js"')
+    expect(quoteForDisplay('a\\b"c')).toBe(String.raw`"a\\b\"c"`)
+    expect(quoteForDisplay("\u001b[2J\n\t")).toBe(String.raw`"\u001b[2J\n\t"`)
+    expect(quoteForDisplay("\u007f\u0085\u009b")).toBe(String.raw`"\u007f\u0085\u009b"`)
+    expect(quoteForDisplay("a\u2028b\u2029c")).toBe(String.raw`"a\u2028b\u2029c"`)
+    // Bidi override, zero-width space, soft hyphen, BOM and a Unicode tag.
+    expect(quoteForDisplay("\u202eexe.txt\u200b\u00ad\ufeff\u{E0041}")).toBe(
+      String.raw`"\u202eexe.txt\u200b\u00ad\ufeff\udb40\udc41"`
+    )
+    // Other non-ASCII text stays readable.
+    expect(quoteForDisplay("café/\u{1F600}")).toBe('"café/\u{1F600}"')
   })
 })

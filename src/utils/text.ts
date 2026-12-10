@@ -43,3 +43,34 @@ export function restAfterWhitespace(text: string, start: number, allowEmpty: boo
   if (valueStart > start && !isLineTerminator(text[valueStart - 1])) return text.slice(valueStart - 1)
   return null
 }
+
+/**
+ * The first `max` UTF-16 units of `text`, or one fewer when the cut would
+ * split a surrogate pair, so the result never ends in half a character.
+ */
+export function sliceWhole(text: string, max: number): string {
+  if (text.length <= max) return text
+  const last = text.charCodeAt(max - 1)
+  const next = text.charCodeAt(max)
+  const splitsPair = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+  return text.slice(0, splitsPair ? max - 1 : max)
+}
+
+// What JSON.stringify leaves as it is but a terminal or page shouldn't get
+// raw: DEL, C1 controls, line and paragraph separators, and every Unicode
+// format character (`\p{Cf}`: soft hyphen, bidi overrides and isolates,
+// zero-width characters, tags). C0 controls are already escaped by JSON.
+const UNSAFE_DISPLAY_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/gu
+
+/**
+ * `text` in double quotes, safe to show in a finding: JSON-quoted, with the
+ * characters above written as `\uXXXX`. A literal backslash stays `\\`, so
+ * the two can't be confused. The Flagrix CLI quotes folder names this way.
+ */
+export function quoteForDisplay(text: string): string {
+  return JSON.stringify(text).replace(UNSAFE_DISPLAY_CHARS, (match) => {
+    let out = ""
+    for (let i = 0; i < match.length; i++) out += `\\u${match.charCodeAt(i).toString(16).padStart(4, "0")}`
+    return out
+  })
+}

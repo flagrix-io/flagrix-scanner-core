@@ -3299,6 +3299,8 @@ describe("scanFileTree — crafted paths and long runs", () => {
     expect(finding).toMatchObject({ severity: "critical", confidence: "high", type: "SUPPLY_CHAIN_RISK" })
     // Two files, the folder and the symlink.
     expect(finding?.description).toContain("4 entries")
+    // The first one, shortened as it is listed below.
+    expect(finding?.file).toBe(`${tooLong.slice(0, 200)}…`)
     expect(result.riskLevel).toBe("high")
     expect(result.safeToClone).toBe(false)
     expect(result.scanSummary.scannedFiles).toEqual(expect.arrayContaining(["src/ok.js", atLimit, longestName]))
@@ -3313,6 +3315,26 @@ describe("scanFileTree — crafted paths and long runs", () => {
     ])
     expect(result.scanSummary.skippedFiles[0]?.reason).toBe("path-too-long")
     expect(result.scanSummary.skippedCount).toBeGreaterThanOrEqual(3)
+  })
+
+  it("quotes a left-out path with control and format characters escaped, and never cuts a character in half", async () => {
+    // The path comes from the archive, and the CLI prints a finding's
+    // description to the terminal as it is. An emoji straddles the
+    // 200-character cut.
+    const unsafe = "\u001b[31m\u202e\u2028\u200b\u007f\u009b\u{E0041}"
+    const head = `lib/${unsafe}`
+    const path = `${head}${"a".repeat(199 - head.length)}\u{1F600}${"b".repeat(600)}.js`
+    expect(path.charCodeAt(199)).toBe(0xd83d)
+    const result = await scanArchive({ [path]: "export const x = 1\n" })
+    const finding = result.findings.find((f) => f.pattern === "ARCHIVE_PATH_TRAVERSAL")
+    const shortened = `${path.slice(0, 199)}…`
+    expect(result.scanSummary.skippedFiles).toContainEqual({ path: shortened, reason: "path-too-long" })
+    expect(finding?.file).toBe(shortened)
+    expect(finding?.description).toContain(
+      String.raw`First: "lib/\u001b[31m\u202e\u2028\u200b\u007f\u009b\udb40\udc41${"a".repeat(199 - head.length)}…" (a `
+    )
+    expect(finding?.description).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u)
+    expect(finding?.description).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/)
   })
 
   it("counts a backslash as a folder break in archives, but not in local folders", async () => {

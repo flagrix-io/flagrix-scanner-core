@@ -25,7 +25,14 @@ import type {
 import { DEFAULT_DISCLAIMER } from "../types/index.js"
 import { collectEvidence } from "../utils/evidence.js"
 import { maskRegexLiterals, maskStringLiterals } from "../utils/mask.js"
-import { isLineTerminator, isRegexWhitespace, restAfterWhitespace, trimTrailing } from "../utils/text.js"
+import {
+  isLineTerminator,
+  isRegexWhitespace,
+  quoteForDisplay,
+  restAfterWhitespace,
+  sliceWhole,
+  trimTrailing,
+} from "../utils/text.js"
 import { matchOsvFeed, npmDependencies, pythonDependencies, resolveNpmAlias, type DeclaredDependency } from "../github/osv-feed.js"
 import {
   calculateRawRiskScore,
@@ -1544,9 +1551,9 @@ function pathOverLimit(path: string, backslashSeparates: boolean): string | null
   return null
 }
 
-/** A path short enough to list in a result. */
+/** A path short enough to list in a result: its first 200 characters, never half a surrogate pair. */
 function shortenPath(path: string): string {
-  return path.length > 200 ? `${path.slice(0, 200)}…` : path
+  return path.length > 200 ? `${sliceWhole(path, 200)}…` : path
 }
 
 interface NormalizedTreeEntry {
@@ -2043,10 +2050,14 @@ export async function scanFileTree(
         confidence: "high",
         type: "SUPPLY_CHAIN_RISK",
         pattern: "ARCHIVE_PATH_TRAVERSAL",
+        // Shortened as in skippedFiles, so a file matches its entry there.
+        file: shortenPath(first.path),
+        // The path comes from the archive or folder, so the description
+        // quotes it with control and format characters escaped.
         description:
           `${count} with an overly long path (over ${MAX_TREE_PATH_LENGTH.toLocaleString("en-US")} characters, ` +
           `or ${MAX_TREE_PATH_SEGMENT_LENGTH} in one name) left out of the scan. ` +
-          `Paths like these don't occur in normal repositories. First: "${shortenPath(first.path)}" (${first.why}).`,
+          `Paths like these don't occur in normal repositories. First: ${quoteForDisplay(shortenPath(first.path))} (${first.why}).`,
       })
       patternsMatched++
     }
