@@ -485,6 +485,22 @@ describe("files in test folders that something runs", () => {
     expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/package.json")
   })
 
+  it.each([
+    "node tests/task\ntsx tests/task",
+    "tsx tests/task\nnode tests/task",
+    "node tests/./task\ntsx tests/task",
+  ])("retains both runtime resolutions for %s", async (command) => {
+    const result = await scan({
+      "a/.git/config": "[core]\n hooksPath = ../hooks\n",
+      "hooks/pre-commit": command,
+      "a/tests/task/package.json": JSON.stringify({ main: "entry.cjs" }),
+      "a/tests/task/entry.cjs": 2 * MB,
+      "a/tests/task.ts": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("a/tests/task/entry.cjs")
+    expect(result.scanSummary.unreadExecutedFiles).toContain("a/tests/task.ts")
+  })
+
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
     ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
     ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],

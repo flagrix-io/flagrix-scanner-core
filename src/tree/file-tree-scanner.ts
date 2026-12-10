@@ -2300,24 +2300,26 @@ export async function scanFileTree(
   }
 
   const nodeMetadata = new Map<string, string>()
-  const runtimeOperands = new Map<string, Map<string, boolean>>()
-  const runtimeTargetsOf = (command: string, base: string): Map<string, boolean> => {
+  // Bit 1: Node entry lookup; bit 2: the other supported runtime lookup.
+  const runtimeOperands = new Map<string, Map<string, number>>()
+  const runtimeTargetsOf = (command: string, base: string): Map<string, number> => {
     let raw = runtimeOperands.get(command)
     if (!raw) {
-      raw = new Map<string, boolean>()
+      raw = new Map<string, number>()
       for (const segment of shellCommandSegments(command)) {
         const text = shellCommandText(segment)
         for (const match of text.matchAll(RUNTIME_INVOCATION)) {
           if (match.index !== 0 || INLINE_CODE_FLAG.test(match[1]!)) continue
-          raw.set(match[2]!, /^(?:node|nodejs)\s/.test(match[0]))
+          const mode = /^(?:node|nodejs)\s/.test(match[0]) ? 1 : 2
+          raw.set(match[2]!, (raw.get(match[2]!) ?? 0) | mode)
         }
       }
       runtimeOperands.set(command, raw)
     }
-    const targets = new Map<string, boolean>()
-    for (const [operand, isNode] of raw) {
+    const targets = new Map<string, number>()
+    for (const [operand, modes] of raw) {
       const path = resolveRepoPath(base, operand)
-      if (path) targets.set(path, isNode)
+      if (path) targets.set(path, (targets.get(path) ?? 0) | modes)
     }
     return targets
   }
@@ -2349,8 +2351,8 @@ export async function scanFileTree(
   // Read only directory manifests needed by a Node entry point. The normal
   // queue still accounts for the read and analyzes the manifest as data.
   const prepareScriptTargets = async (command: string, sourceFile: string, base: string) => {
-    for (const [target, isNode] of runtimeTargetsOf(command, base)) {
-      if (!isNode || nodeFile(target, sourceFile) || nodeMetadata.has(target)) continue
+    for (const [target, modes] of runtimeTargetsOf(command, base)) {
+      if (!(modes & 1) || nodeFile(target, sourceFile) || nodeMetadata.has(target)) continue
       const manifest = findBlob(`${target}/package.json`, sourceFile)
       if (!manifest) continue
       if (manifest.size !== undefined && manifest.size > MAX_FILE_SIZE_BYTES) {
@@ -2372,14 +2374,20 @@ export async function scanFileTree(
   const resolveScriptTargets = (command: string, sourceFile: string, base: string, selectedTargets?: string[]): string[] => {
     const targets = selectedTargets ?? extractCommandTargetsWithMode(command, sourceFile, isGitHook(sourceFile), base, false)
     const runtimeTargets = runtimeTargetsOf(command, base)
-    return targets.map((target) => {
-      if (runtimeTargets.get(target) === true) return nodeEntry(target, sourceFile)?.path ?? target
-      for (const suffix of runtimeTargets.has(target) ? IMPORT_EXTENSIONS : [""]) {
-        const item = findBlob(target + suffix, sourceFile)
-        if (item) return item.path
+    const resolved = new Set<string>()
+    for (const target of targets) {
+      const modes = runtimeTargets.get(target) ?? 0
+      if (modes & 1) resolved.add(nodeEntry(target, sourceFile)?.path ?? target)
+      if (modes === 0 || (modes & 2)) {
+        let path = target
+        for (const suffix of modes & 2 ? IMPORT_EXTENSIONS : [""]) {
+          const item = findBlob(target + suffix, sourceFile)
+          if (item) { path = item.path; break }
+        }
+        resolved.add(path)
       }
-      return target
-    })
+    }
+    return [...resolved]
   }
 
   const queued = new Set(filesToScan.map((item) => item.path))
