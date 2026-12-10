@@ -22,6 +22,7 @@ export type {
   GitHubScanResult,
   SkipReason,
   SkippedFile,
+  IncompleteReason,
   GitHubUserFeatures,
   GitHubUserScanResult,
   DocumentMetadata,

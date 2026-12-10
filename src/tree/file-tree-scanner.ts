@@ -1703,6 +1703,8 @@ interface PartitionedTree {
   sourceBlobs: NormalizedTreeEntry[]
   hookNamedByDir: Map<string, NormalizedTreeEntry[]>
   conventionalHooksByDir: Map<string, NormalizedTreeEntry[]>
+  /** Hook-named files over the size limit, by folder: never read, and named if their folder is a hooks folder. */
+  oversizedHooksByDir: Map<string, NormalizedTreeEntry[]>
   bareGitConfigPaths: Set<string>
   bareGitHookPaths: Set<string>
   initialSkips: Array<{ path: string; reason: SkipReason }>
@@ -1794,6 +1796,7 @@ function partitionTree(
   // `core.hooksPath` pointing at them still records the activating repo root.
   const hookNamedByDir = new Map<string, NormalizedTreeEntry[]>()
   const conventionalHooksByDir = new Map<string, NormalizedTreeEntry[]>()
+  const oversizedHooksByDir = new Map<string, NormalizedTreeEntry[]>()
   const pushToBucket = (
     map: Map<string, NormalizedTreeEntry[]>,
     key: string,
@@ -1810,11 +1813,11 @@ function partitionTree(
     const slash = item.path.lastIndexOf("/")
     const leaf = slash === -1 ? item.path : item.path.slice(slash + 1)
     if (!GIT_HOOK_NAME.test(canonicalizePathSegment(leaf))) continue
-    if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
     const dir = slash === -1 ? "" : item.path.slice(0, slash)
     const isConventional =
       isConfigFileNormalized(item.path, projectRoots) || bareGitHookPaths.has(item.path)
-    const bucket = isConventional ? conventionalHooksByDir : hookNamedByDir
+    const oversized = item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES
+    const bucket = oversized ? oversizedHooksByDir : isConventional ? conventionalHooksByDir : hookNamedByDir
     pushToBucket(bucket, dir, item)
     const canonDir = canonicalizeRelPath(dir)
     if (canonDir !== dir) {
@@ -1830,6 +1833,7 @@ function partitionTree(
     sourceBlobs,
     hookNamedByDir,
     conventionalHooksByDir,
+    oversizedHooksByDir,
     bareGitConfigPaths,
     bareGitHookPaths,
     initialSkips,
@@ -2335,6 +2339,16 @@ export async function scanFileTree(
     hooksPathFiles.has(path) ||
     dynamicGitConfigMeta.has(path) ||
     dynamicGitCommonDirPaths.has(path)
+  // Hooks in a folder core.hooksPath named, local/included/bare Git configs,
+  // `.git` gitfiles, and npm 12 extension-file targets are executed configs
+  // too, which their paths alone cannot always say.
+  const executedConfig = (path: string) =>
+    isExecutedConfigWithIndex(path, projectRoots) ||
+    isGitHook(path) ||
+    isGitConfig(path) ||
+    isGitCommonDir(path) ||
+    isGitFilePath(path) ||
+    npmExtensionFiles.has(path)
   const installHooks: InstallHook[] = []
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
@@ -2363,11 +2377,23 @@ export async function scanFileTree(
     skippedCount--
   }
 
-  const queueCommandTarget = (target: string, sourceFile?: string) => {
+  // Files that run on clone, install, commit or agent start, left unread
+  // because they are over the size limit. Any of them leaves the scan
+  // incomplete: a hook padded past the limit must not read as clean.
+  const unreadExecuted = new Set<string>()
+  const tooLargeToRead = (item: NormalizedTreeEntry, executed: boolean): boolean => {
+    if (item.size === undefined || item.size <= MAX_FILE_SIZE_BYTES) return false
+    if (executed && !isPathTest(item.path)) unreadExecuted.add(item.path)
+    return true
+  }
+
+  // `executed`: the target runs without being asked for, from a hook, a Git
+  // config or an executed config, rather than from a script someone runs.
+  const queueCommandTarget = (target: string, sourceFile?: string, executed = false) => {
     if (commandTargets.size >= MAX_COMMAND_TARGETS) return
     const item = findBlob(target, sourceFile)
     if (!item || queued.has(item.path)) return
-    if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) return
+    if (tooLargeToRead(item, executed)) return
     unskip(item.path)
     queued.add(item.path)
     commandTargets.add(item.path)
@@ -2437,7 +2463,7 @@ export async function scanFileTree(
         seen.add(resolved)
         invocations.push({ target: resolved, workingDir: "" })
       }
-      queueCommandTarget(target, hookPath)
+      queueCommandTarget(target, hookPath, true)
     }
     if (!isPathTest(hookPath) && invocations.length > 0) {
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
@@ -2507,7 +2533,7 @@ export async function scanFileTree(
         seenResolved.add(resolved)
         invocations.push({ target: resolved, workingDir: originRoot })
       }
-      queueCommandTarget(target, hookPath)
+      queueCommandTarget(target, hookPath, true)
     }
     if (!isPathTest(hookPath) && invocations.length > 0) {
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
@@ -2561,12 +2587,17 @@ export async function scanFileTree(
       hooksPathFiles.add(item.path)
       filesToScan.push(item)
     }
+    const oversized =
+      partition.oversizedHooksByDir.get(targetDir) ??
+      partition.oversizedHooksByDir.get(canonTargetDir) ??
+      []
+    for (const item of oversized) tooLargeToRead(item, true)
   }
 
   const queueGitDirMetadata = (gitDir: string, repoRoot: string, sourceFile: string) => {
     for (const cfgLeaf of ["config", "config.worktree"]) {
       const cfgItem = findBlob(`${gitDir}/${cfgLeaf}`, sourceFile)
-      if (!cfgItem || (cfgItem.size !== undefined && cfgItem.size > MAX_FILE_SIZE_BYTES)) continue
+      if (!cfgItem || tooLargeToRead(cfgItem, true)) continue
       if (!dynamicGitConfigMeta.has(cfgItem.path)) {
         dynamicGitConfigMeta.set(cfgItem.path, { repoRoot, depth: 0 })
       }
@@ -2581,7 +2612,7 @@ export async function scanFileTree(
     const commonDirItem = findBlob(`${gitDir}/commondir`, sourceFile)
     if (
       commonDirItem &&
-      (commonDirItem.size === undefined || commonDirItem.size <= MAX_FILE_SIZE_BYTES) &&
+      !tooLargeToRead(commonDirItem, true) &&
       !dynamicGitCommonDirPaths.has(commonDirItem.path)
     ) {
       dynamicGitCommonDirPaths.add(commonDirItem.path)
@@ -2701,7 +2732,7 @@ export async function scanFileTree(
     for (const target of targets) {
       const item = findBlob(target, configPath)
       resolvedTargets.push(item ? item.path : target)
-      queueCommandTarget(target, configPath)
+      queueCommandTarget(target, configPath, true)
     }
     if (resolvedTargets.length > 0) {
       mergeLocalScriptEntry(
@@ -2748,7 +2779,7 @@ export async function scanFileTree(
       for (const relInclude of includes.inTree) {
         const item = findBlob(relInclude, configPath)
         if (!item) continue
-        if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
+        if (tooLargeToRead(item, true)) continue
         if (!dynamicGitConfigMeta.has(item.path)) {
           if (gitConfigIncludeCount >= MAX_GIT_CONFIG_INCLUDES) {
             findings.push({
@@ -2941,7 +2972,7 @@ export async function scanFileTree(
             workingDir !== undefined ? { target: resolved, workingDir } : { target: resolved }
           )
         }
-        queueCommandTarget(rawTarget, file.path)
+        queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path))
       }
       if (hook) {
         const origins = hooksPathRoots.get(file.path)
@@ -3000,7 +3031,7 @@ export async function scanFileTree(
           npmExtensionFiles.add(resolvedPath)
           recordNpmExtensionWorkingDir(resolvedPath, npmrcDir)
           if (!item || queued.has(item.path)) continue
-          if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
+          if (tooLargeToRead(item, true)) continue
           unskip(item.path)
           queued.add(item.path)
           commandTargets.add(item.path)
@@ -3389,7 +3420,7 @@ export async function scanFileTree(
                 item &&
                 !queued.has(item.path) &&
                 installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
-                (item.size === undefined || item.size <= MAX_FILE_SIZE_BYTES)
+                !tooLargeToRead(item, true)
               ) {
                 installHookFiles.add(item.path)
                 unskip(item.path)
@@ -3506,7 +3537,7 @@ export async function scanFileTree(
           if (scannedContent.has(path) || queued.has(path)) continue
           if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
           const item = blobsByPath.get(path)
-          if (!item || (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES)) continue
+          if (!item || tooLargeToRead(item, true)) continue
           installHookFiles.add(path)
           unskip(path)
           queued.add(path)
@@ -3666,18 +3697,24 @@ export async function scanFileTree(
       patternsMatched += extra.length
     }
 
+    // Executed files over the size limit: hooks, Git configs and executed
+    // configs by path, and the targets of install hooks. Targets reached from
+    // hooks and configs were noted as they were found.
+    for (const item of partition.blobs) {
+      if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES && executedConfig(item.path)) {
+        tooLargeToRead(item, true)
+      }
+    }
+    for (const hook of installHooks) {
+      for (const target of hook.targets) {
+        const item = blobsByPath.get(target)
+        if (item) tooLargeToRead(item, true)
+      }
+    }
+    const unreadExecutedFiles = [...unreadExecuted].slice(0, MAX_SKIPPED_FILES_LISTED)
+
     const rawRiskScore = calculateRawRiskScore(findings)
     const riskScore = calculateRiskScore(findings)
-    // Hooks in a folder core.hooksPath named, local/included/bare Git configs,
-    // `.git` gitfiles, and npm 12 extension-file targets are executed configs
-    // too, which their paths alone cannot always say.
-    const executedConfig = (path: string) =>
-      isExecutedConfigWithIndex(path, projectRoots) ||
-      isGitHook(path) ||
-      isGitConfig(path) ||
-      isGitCommonDir(path) ||
-      isGitFilePath(path) ||
-      npmExtensionFiles.has(path)
     const riskLevel = getRiskLevel(riskScore, findings, executedConfig)
     const floor = getExecutedConfigFloor(riskScore, riskLevel, findings, executedConfig)
     const cloneBlockingFindings = findings.filter((finding) => finding.cloneBlocking !== false)
@@ -3713,12 +3750,15 @@ export async function scanFileTree(
         treeTruncated,
         readMode,
         ...(options.readFallbackReason ? { readFallbackReason: options.readFallbackReason } : {}),
-        complete: !rateLimited && fetchFailures === 0,
+        complete: !rateLimited && fetchFailures === 0 && unreadExecuted.size === 0,
         ...(rateLimited
           ? { incompleteReason: "rate-limit" as const }
           : fetchFailures > 0
             ? { incompleteReason: "fetch-errors" as const }
-            : {}),
+            : unreadExecuted.size > 0
+              ? { incompleteReason: "executed-file-too-large" as const }
+              : {}),
+        ...(unreadExecutedFiles.length > 0 ? { unreadExecutedFiles } : {}),
       },
       findings,
       safeToClone: cloneRiskLevel === "low",

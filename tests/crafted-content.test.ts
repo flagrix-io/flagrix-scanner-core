@@ -19,6 +19,8 @@ const NO_RULES: SignatureDatabase = {
   yaraRules: [],
 }
 
+const MB = 1024 * 1024
+
 /**
  * A tree of files given as content or as a size alone. A file given by size
  * is over the 1 MB limit and never read; reading it fails the test.
@@ -306,5 +308,81 @@ describe("rewritten content checks still find what they found", () => {
     expect(encoded.findings.some((f) => f.type === "HEAVY_ENCODING")).toBe(true)
     const link = pdf("https://raw.githubusercontent.com/x/y/main/run.sh")
     expect(link.findings.some((f) => f.type === "SUSPICIOUS_URL")).toBe(true)
+  })
+})
+
+describe("executed files over the size limit", () => {
+  const unread = (result: FileTreeScanResult) => ({
+    complete: result.scanSummary.complete,
+    incompleteReason: result.scanSummary.incompleteReason,
+    unreadExecutedFiles: result.scanSummary.unreadExecutedFiles,
+  })
+
+  it("leaves the scan incomplete when a hook is too large to read", async () => {
+    const result = await scan({
+      ".husky/pre-commit": 2 * MB,
+      "README.md": "# x\n",
+      "src/index.js": "export const a = 1\n",
+    })
+    expect(result.riskLevel).toBe("low")
+    expect(unread(result)).toEqual({
+      complete: false,
+      incompleteReason: "executed-file-too-large",
+      unreadExecutedFiles: [".husky/pre-commit"],
+    })
+    expect(result.scanSummary.skippedFiles).toContainEqual({ path: ".husky/pre-commit", reason: "too-large" })
+  })
+
+  it("does the same for a .git hook, Git config, MCP config and npm extension file", async () => {
+    for (const path of [".git/hooks/post-checkout", ".git/config", ".mcp.json", ".npm-extension.mjs"]) {
+      const result = await scan({ [path]: 2 * MB, "src/index.js": "export const a = 1\n" })
+      expect(unread(result), path).toEqual({
+        complete: false,
+        incompleteReason: "executed-file-too-large",
+        unreadExecutedFiles: [path],
+      })
+    }
+  })
+
+  it("does the same for a hook in a folder core.hooksPath names", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { prepare: "git config core.hooksPath tools/hooks" } }),
+      "tools/hooks/pre-commit": 2 * MB,
+    })
+    expect(unread(result)).toEqual({
+      complete: false,
+      incompleteReason: "executed-file-too-large",
+      unreadExecutedFiles: ["tools/hooks/pre-commit"],
+    })
+  })
+
+  it("does the same for the target of an install hook or a git hook", async () => {
+    const install = await scan({
+      "package.json": pkg({ scripts: { postinstall: "node scripts/setup.js" } }),
+      "scripts/setup.js": 2 * MB,
+    })
+    expect(unread(install).unreadExecutedFiles).toEqual(["scripts/setup.js"])
+    expect(install.scanSummary.complete).toBe(false)
+
+    const hook = await scan({
+      ".husky/pre-commit": "#!/bin/sh\nnode tools/check.js\n",
+      "tools/check.js": 2 * MB,
+    })
+    expect(unread(hook).unreadExecutedFiles).toEqual(["tools/check.js"])
+    expect(hook.scanSummary.complete).toBe(false)
+  })
+
+  it("keeps the scan complete when only ordinary files are too large", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { build: "node scripts/build.js" } }),
+      "scripts/build.js": 2 * MB,
+      "dist/bundle.js": 5 * MB,
+      "data/big.json": 3 * MB,
+      "tools/hooks/pre-commit": 2 * MB,
+      "test/fixtures/.husky/pre-commit": 2 * MB,
+      "src/index.js": "export const a = 1\n",
+    })
+    expect(unread(result)).toEqual({ complete: true, incompleteReason: undefined, unreadExecutedFiles: undefined })
+    expect(result.scanSummary.skippedFiles).toContainEqual({ path: "dist/bundle.js", reason: "too-large" })
   })
 })

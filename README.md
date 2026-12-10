@@ -175,6 +175,16 @@ if (!result.scanSummary.complete) {
 other reason; those do not stop the scan, since one bad response says nothing
 about the next file.
 
+It is `"executed-file-too-large"` when a file that runs on clone, install,
+commit or agent start was over the 1 MB read limit: a Git hook (including one in
+a `core.hooksPath` folder), a Git config, an MCP or agent config, another
+executed config such as `tailwind.config.js` or `.npm-extension.mjs`, an
+install-hook script or a script a hook or config runs. Padding one past the
+limit would otherwise leave it unread and the scan clean.
+`scanSummary.unreadExecutedFiles` lists them. Other files over the limit, such
+as a bundle or a data file, are skipped as `too-large` without affecting
+`complete`.
+
 ## What a 404 means
 
 GitHub answers `404` rather than `403` for a repository the caller may not see, so "not found" really means "not visible to you". `githubNotFoundError(hasToken)` splits the two cases, because they have different fixes:

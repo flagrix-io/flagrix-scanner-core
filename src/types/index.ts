@@ -123,6 +123,14 @@ export type SkipReason =
   | "rate-limited" // selected, but the GitHub request budget ran out first
   | "path-too-long" // archive/tree/local path over MAX_TREE_PATH_LENGTH or MAX_TREE_PATH_SEGMENT_LENGTH; listed shortened
 
+/**
+ * Why a scan's coverage fell short. `"executed-file-too-large"`: a hook,
+ * Git config, executed config or install-hook target was over the size
+ * limit, so it was never read. When there are several reasons, the first
+ * of rate limit, fetch errors and executed file is given.
+ */
+export type IncompleteReason = "rate-limit" | "fetch-errors" | "executed-file-too-large"
+
 export interface SkippedFile {
   path: string
   reason: SkipReason
@@ -190,10 +198,20 @@ export interface FileTreeScanSummary {
   readMode: ScanReadMode
   /** Why a preferred whole-snapshot read was not used, when applicable. */
   readFallbackReason?: "too-large" | "unavailable" | "unreadable"
-  /** Whether every file the scan selected was actually read. */
+  /**
+   * Whether every file the scan selected was actually read, and every file
+   * that runs on clone, install, commit or agent start (hooks, Git configs,
+   * executed configs, install-hook targets) was under the size limit.
+   */
   complete: boolean
   /** Why coverage fell short, when `complete` is false. */
-  incompleteReason?: "rate-limit" | "fetch-errors"
+  incompleteReason?: IncompleteReason
+  /**
+   * Files that run on clone, install, commit or agent start but were over
+   * the size limit, so never read (capped list). Any of them makes
+   * `complete` false. They are also in `skippedFiles`.
+   */
+  unreadExecutedFiles?: string[]
 }
 
 export interface FileTreeScanResult extends RiskAssessment {
@@ -321,11 +339,14 @@ export interface GitHubScanResult extends RiskAssessment {
      * verdict rests on partial evidence — unread files cannot clear a repo, so
      * a "no findings" result is only as strong as its coverage. Consumers must
      * qualify the verdict when this is false rather than presenting it as a
-     * clean bill of health.
+     * clean bill of health. A hook, Git config, executed config or
+     * install-hook target over the size limit also makes it false.
      */
     complete: boolean
     /** Why coverage fell short, when `complete` is false. */
-    incompleteReason?: "rate-limit" | "fetch-errors"
+    incompleteReason?: IncompleteReason
+    /** Files that run on clone, install, commit or agent start, left unread for their size (capped list). */
+    unreadExecutedFiles?: string[]
   }
   findings: GitHubFinding[]
   safeToClone: boolean
