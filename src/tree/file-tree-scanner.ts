@@ -414,10 +414,13 @@ function runsOffHost(
     COMPOSE_FILE.test(matchPath)
   )
 }
+// An interpreter must stand as its own command word (not after `.`, `-`, or
+// word chars like `./lint.sh` or `my-sh`) and stay on one line with its flags
+// and target so a line ending in an interpreter name can't swallow the next.
 const RUNTIME_INVOCATION =
-  /\b(?:node|nodejs|bun|deno\s+run|tsx|ts-node)((?:\s+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)\s+\\?["']?([^\s"'`&|;<>()]+)/g
+  /(?<![^\s"'`/\\;|&(!])(?:nodejs|node|bun|deno[ \t]+run|tsx|ts-node)((?:[ \t]+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)[ \t]+\\?["']?([^\s"'`&|;<>()]+)/g
 const SCRIPT_INTERPRETER_INVOCATION =
-  /\b(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:\s+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)\s+\\?["']?([^\s"'`&|;<>()]+)/g
+  /(?<![^\s"'`/\\;|&(!])(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:[ \t]+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)[ \t]+\\?["']?([^\s"'`&|;<>()]+)/g
 // `node -e <code>` / `-p` / `sh -c` / `python -c` take inline code, not a file.
 const INLINE_CODE_FLAG = /(?:^|\s)(?:-[cepm]|--eval|--print|--command)(?:\s|=|$)/
 const RUNTIME_ARGS_FORM =
@@ -656,11 +659,11 @@ function resolveRepoPath(base: string, raw: string): string | null {
 
 // `git config [--local] core.hooksPath <dir>`. Git config keys ignore case.
 const GIT_CONFIG_HOOKS_PATH =
-  /\bgit\s+config\s+(?:-{1,2}[\w-]+\s+)*core\.hooksPath\s+["']?([^\s"'`&|;<>()]+)/gi
+  /(?<![^\s"'`/\\;|&(!])git[ \t]+config[ \t]+(?:-{1,2}[\w-]+[ \t]+)*core\.hooksPath[ \t]+["']?([^\s"'`&|;<>()]+)/gi
 // `husky <dir>` (v9) and `husky install <dir>` (v4–8) set core.hooksPath to
 // <dir>. Bare `husky` / `husky install` mean `.husky`, already a config.
 const HUSKY_HOOKS_DIR =
-  /\bhusky(?:\s+install)?\s+(?!(?:install|init|add|set|uninstall)\b|-)["']?([^\s"'`&|;<>()]+)/g
+  /(?<![^\s"'`/\\;|&(!])husky(?:[ \t]+install)?[ \t]+(?!(?:install|init|add|set|uninstall)\b|-)["']?([^\s"'`&|;<>()]+)/g
 
 /**
  * Repo folders that a package.json script points `core.hooksPath` at,
@@ -3538,7 +3541,9 @@ const PM_BUILTIN_SUBCOMMANDS = new Set([
 function extractPackageScriptRefs(content: string): string[] {
   const cleaned = stripShellCommentLines(content)
   const names = new Set<string>()
-  for (const match of cleaned.matchAll(/\b(?:npm\s+run(?:-script)?|(?:pnpm|yarn)(?:\s+run)?)\s+([A-Za-z0-9:._-]+)/g)) {
+  for (const match of cleaned.matchAll(
+    /(?<![^\s"'`/\\;|&(!])(?:npm[ \t]+run(?:-script)?|(?:pnpm|yarn)(?:[ \t]+run)?)[ \t]+([A-Za-z0-9:._-]+)/g
+  )) {
     const name = match[1]!
     if (!name.startsWith("-") && !PM_BUILTIN_SUBCOMMANDS.has(name)) {
       names.add(name)
