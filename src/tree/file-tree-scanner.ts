@@ -25,6 +25,7 @@ import type {
 import { DEFAULT_DISCLAIMER } from "../types/index.js"
 import { collectEvidence } from "../utils/evidence.js"
 import { maskRegexLiterals, maskStringLiterals } from "../utils/mask.js"
+import { isLineTerminator, isRegexWhitespace, restAfterWhitespace, trimTrailing } from "../utils/text.js"
 import { matchOsvFeed, npmDependencies, pythonDependencies, resolveNpmAlias, type DeclaredDependency } from "../github/osv-feed.js"
 import {
   calculateRawRiskScore,
@@ -154,6 +155,19 @@ const MCP_CONFIG_FILE =
 // in workspaces or dependencies are ignored unless referenced via `.npmrc` `extension-file`).
 const NPM_EXTENSION_FILE = /^\.npm-extension\.[mc]js$/
 
+/**
+ * `(?:^|\/)<dir>.*<end>$`, as a regex that runs in linear time. Written that
+ * way, a path that repeats `<dir>` k times and doesn't end in `<end>` is
+ * scanned to its end once per repeat. This one tries only the last `<dir>`:
+ * the lookahead finds it and `\1` takes it whole, so no earlier one is tried.
+ * That matches the same paths, because if any `<dir>` works the last one does:
+ * it is nearer the end, and with `<dir>` ending in `/` and `<end>` holding
+ * none, it can't overlap `<end>`.
+ */
+function underDirEndingWith(dir: string, end: string): RegExp {
+  return new RegExp(String.raw`^(?=([^]*(?:^|\/)${dir}))\1[^\n\r\u2028\u2029]*${end}$`)
+}
+
 const CONFIG_FILE_PATTERNS: RegExp[] = [
   /(?:^|\/)\.vscode\/(?:tasks|settings|launch|mcp)\.json$/,
   CLAUDE_SETTINGS_FILE,
@@ -173,10 +187,10 @@ const CONFIG_FILE_PATTERNS: RegExp[] = [
   /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i,
   /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$/,
   /(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$/,
-  /(?:^|\/)\.(?:cursor|windsurf)\/rules\/.*\.mdc?$/,
+  underDirEndingWith(String.raw`\.(?:cursor|windsurf)\/rules\/`, String.raw`\.mdc?`),
   // Prompts, slash commands, subagents and skills: markdown a coding agent
   // executes on request, with the same reach as a hook.
-  /(?:^|\/)\.claude\/(?:commands|agents)\/.*\.md$/,
+  underDirEndingWith(String.raw`\.claude\/(?:commands|agents)\/`, String.raw`\.md`),
   /^\.github\/copilot-instructions\.md$/,
   /^\.github\/(?:instructions|prompts)\/[^/]+\.md$/,
 ]
@@ -716,9 +730,9 @@ export function extractNpmExtensionFiles(content: string, npmrcPath: string): st
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line || line.startsWith("#") || line.startsWith(";")) continue
-    const match = line.match(/^extension-file\s*=\s*(.+)$/i)
-    if (!match) continue
-    const value = match[1]!.trim().replace(/^["']|["']$/g, "")
+    const setting = settingValue(line, /^extension-file\s*=/i)
+    if (setting === null) continue
+    const value = setting.trim().replace(/^["']|["']$/g, "")
     const resolved = resolveRepoPath(base, value)
     if (resolved && /\.[mc]js$/i.test(resolved)) targets.add(resolved)
   }
@@ -778,15 +792,15 @@ export function extractNpmrcAllowScripts(content: string, file: string): AllowSc
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line || line.startsWith("#") || line.startsWith(";")) continue
-    const dangerous = line.match(/^dangerously-allow-all-scripts\s*=\s*(.+)$/i)
-    if (dangerous && /^true$/i.test(dangerous[1]!.trim())) {
+    const dangerous = settingValue(line, /^dangerously-allow-all-scripts\s*=/i)
+    if (dangerous !== null && /^true$/i.test(dangerous.trim())) {
       dangerouslyAllowAll = true
       allowAll = true
       continue
     }
-    const allow = line.match(/^allow-scripts\s*=\s*(.+)$/i)
-    if (!allow) continue
-    const val = allow[1]!.trim().replace(/^["']|["']$/g, "")
+    const allow = settingValue(line, /^allow-scripts\s*=/i)
+    if (allow === null) continue
+    const val = allow.trim().replace(/^["']|["']$/g, "")
     for (const part of val.split(",")) {
       const name = part.trim()
       if (!name || name.startsWith("!")) continue
@@ -798,8 +812,19 @@ export function extractNpmrcAllowScripts(content: string, file: string): AllowSc
   return { file, allowAll, dangerouslyAllowAll, packages: [...packages] }
 }
 
+/**
+ * The value of a `<key> = <value>` line: what `^<key>\s*=\s*(.+)$` captures,
+ * where `head` matches `^<key>\s*=`. Done in two steps because the one regex
+ * backtracks through every split of a long whitespace run when the value
+ * holds a line terminator, which is quadratic.
+ */
+function settingValue(line: string, head: RegExp): string | null {
+  const match = head.exec(line)
+  return match ? restAfterWhitespace(line, match[0].length, false) : null
+}
+
 function resolveRepoPath(base: string, raw: string): string | null {
-  const target = raw.replace(/\\+$/, "")
+  const target = trimTrailing(raw, "\\")
   if (!target || /^[-/~$]/.test(target) || target.includes("://")) return null
   const segments: string[] = base ? base.split("/") : []
   for (const segment of target.split("/")) {
@@ -1074,14 +1099,15 @@ function parseGitConfigEntries(content: string): GitConfigEntry[] {
       if (!cursor || cursor.startsWith("#") || cursor.startsWith(";")) continue
     }
 
-    const kv = cursor.match(/^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$/)
-    if (kv && currentSection) {
-      const rawValue = kv[2]!
+    // `^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$`, in two steps (see settingValue).
+    const kvHead = /^([A-Za-z][A-Za-z0-9-]*)\s*=/.exec(cursor)
+    const rawValue = kvHead ? restAfterWhitespace(cursor, kvHead[0].length, true) : null
+    if (kvHead && rawValue !== null && currentSection) {
       const { value, hasSplitQuotes } = parseGitConfigValue(rawValue)
       entries.push({
         section: currentSection,
         subsection: currentSubsection,
-        key: kv[1]!.toLowerCase(),
+        key: kvHead[1]!.toLowerCase(),
         value,
         rawValue,
         line: startLine,
@@ -1186,6 +1212,23 @@ export function extractGitFileTarget(
   const resolved = resolveRelativeToDir(baseDir, raw)
   if (resolved) return { inTree: resolved, external: null }
   return { inTree: null, external: raw }
+}
+
+const STANDARD_GITDIR = /(?:^|\/)\.git\/(worktrees|modules)\/(.+)$/i
+const STANDARD_GITDIR_AFTER_LINE_BREAK = /\/\.git\/(worktrees|modules)\/(.+)$/i
+
+/**
+ * `path.match(STANDARD_GITDIR)`. `(.+)$` can't cross a line terminator, so a
+ * match can only start after the last one. Searching just that part keeps a
+ * gitfile that repeats `/.git/modules/` before a line break from costing a
+ * scan to the end for every repeat.
+ */
+function matchStandardGitdir(path: string): RegExpMatchArray | null {
+  let lastBreak = path.length - 1
+  while (lastBreak >= 0 && !isLineTerminator(path[lastBreak])) lastBreak--
+  return lastBreak === -1
+    ? path.match(STANDARD_GITDIR)
+    : path.slice(lastBreak + 1).match(STANDARD_GITDIR_AFTER_LINE_BREAK)
 }
 
 /**
@@ -1451,6 +1494,7 @@ const MAX_SKIPPED_FILES_LISTED = 500
  * the files over a budget.
  */
 const SKIP_LIST_ORDER: readonly SkipReason[] = [
+  "path-too-long",
   "rate-limited",
   "fetch-failed",
   "over-file-limit",
@@ -1466,6 +1510,44 @@ interface NpmDownloadCacheEntry {
 const NPM_DOWNLOAD_CACHE = new Map<string, NpmDownloadCacheEntry>()
 const NPM_CACHE_TTL_MS = 60 * 60 * 1000
 const NPM_HIGH_DOWNLOAD_THRESHOLD = 100_000
+
+/**
+ * Path limits for archive, tree and local scans: 4,096 characters, and 512
+ * per folder or file name, the CLI's limits for archive entries. A real
+ * checkout stays far below them (Linux allows 4,096 bytes per path and 255 per
+ * name), so an entry past one is crafted. They also keep a scan fast: V8
+ * hashes a string over 16,383 characters by its length alone, so every Map or
+ * Set keyed by such paths goes quadratic. Entries past a limit are left out
+ * before anything is keyed by them, and reported. GitHub scans keep their
+ * paths as GitHub lists them.
+ *
+ * The CLI also stops at 64 nested folders. That isn't needed here: the length
+ * limit already means at most 2,048, and work per path is linear in its
+ * length, so a deep path costs no more than a long one.
+ */
+export const MAX_TREE_PATH_LENGTH = 4096
+export const MAX_TREE_PATH_SEGMENT_LENGTH = 512
+
+/** Which limit `path` breaks, for the finding, or `null` when it is within all of them. */
+function pathOverLimit(path: string, backslashSeparates: boolean): string | null {
+  if (path.length > MAX_TREE_PATH_LENGTH) {
+    return `${path.length.toLocaleString("en-US")} characters; max ${MAX_TREE_PATH_LENGTH.toLocaleString("en-US")}`
+  }
+  let start = 0
+  for (let i = 0; i <= path.length; i++) {
+    if (i < path.length && path[i] !== "/" && !(backslashSeparates && path[i] === "\\")) continue
+    if (i - start > MAX_TREE_PATH_SEGMENT_LENGTH) {
+      return `a ${i - start}-character name; max ${MAX_TREE_PATH_SEGMENT_LENGTH}`
+    }
+    start = i + 1
+  }
+  return null
+}
+
+/** A path short enough to list in a result. */
+function shortenPath(path: string): string {
+  return path.length > 200 ? `${path.slice(0, 200)}…` : path
+}
 
 interface NormalizedTreeEntry {
   path: string
@@ -1507,33 +1589,53 @@ function findBareGitDirs(
   rawEntries: readonly FileTreeEntry[],
   blobs: readonly NormalizedTreeEntry[]
 ): Set<string> {
+  // Folders holding a HEAD file, as canonical paths and as a tree of their
+  // folders, so a path is checked for `objects/` and `refs/` under them in one
+  // walk. Joining the prefix before every `objects` folder instead cost a
+  // path's length for each one.
+  type HeadDir = { children: Map<string, HeadDir>; path?: string }
+  const headTree: HeadDir = { children: new Map() }
   const dirsWithHead = new Set<string>()
-  const dirsWithGitStore = new Set<string>()
-  for (const item of blobs) {
-    const canonSegs = item.path.replace(/\\/g, "/").split("/").map(canonicalizePathSegment)
-    if (canonSegs.length === 0) continue
-    const leaf = canonSegs[canonSegs.length - 1]!
-    if (leaf === "head") {
-      dirsWithHead.add(canonSegs.slice(0, -1).join("/"))
-    }
-    for (let i = 0; i < canonSegs.length - 1; i++) {
-      if (canonSegs[i] === "objects" || canonSegs[i] === "refs") {
-        dirsWithGitStore.add(canonSegs.slice(0, i).join("/"))
+  const canonicalBlobs = blobs.map((item) =>
+    item.path.replace(/\\/g, "/").split("/").map(canonicalizePathSegment)
+  )
+  for (const canonSegs of canonicalBlobs) {
+    if (canonSegs[canonSegs.length - 1] !== "head") continue
+    const dir = canonSegs.slice(0, -1)
+    const path = dir.join("/")
+    if (dirsWithHead.has(path)) continue
+    dirsWithHead.add(path)
+    let node = headTree
+    for (const segment of dir) {
+      let child = node.children.get(segment)
+      if (!child) {
+        child = { children: new Map() }
+        node.children.set(segment, child)
       }
+      node = child
+    }
+    node.path = path
+  }
+  const bareDirs = new Set<string>()
+  if (dirsWithHead.size === 0) return bareDirs
+  for (const canonSegs of canonicalBlobs) {
+    let node: HeadDir | undefined = headTree
+    for (let i = 0; i < canonSegs.length - 1 && node; i++) {
+      if (node.path !== undefined && (canonSegs[i] === "objects" || canonSegs[i] === "refs")) {
+        bareDirs.add(node.path)
+      }
+      node = node.children.get(canonSegs[i]!)
     }
   }
   for (const raw of rawEntries) {
     if (raw.type !== "dir" && raw.type !== "tree") continue
-    const canonSegs = raw.path.replace(/\\/g, "/").replace(/\/+$/, "").split("/").map(canonicalizePathSegment).filter(Boolean)
+    const canonSegs = trimTrailing(raw.path.replace(/\\/g, "/"), "/").split("/").map(canonicalizePathSegment).filter(Boolean)
     if (canonSegs.length === 0) continue
     const leaf = canonSegs[canonSegs.length - 1]!
     if (leaf === "objects" || leaf === "refs") {
-      dirsWithGitStore.add(canonSegs.slice(0, -1).join("/"))
+      const dir = canonSegs.slice(0, -1).join("/")
+      if (dirsWithHead.has(dir)) bareDirs.add(dir)
     }
-  }
-  const bareDirs = new Set<string>()
-  for (const dir of dirsWithHead) {
-    if (dirsWithGitStore.has(dir)) bareDirs.add(dir)
   }
   return bareDirs
 }
@@ -1761,8 +1863,13 @@ export function planTreeSelection(
     typeof optionsOrPreserveExactPaths === "boolean"
       ? false
       : optionsOrPreserveExactPaths.caseInsensitiveRoots ?? false
+  // Paths past the limits are never planned: scanFileTree leaves them out of
+  // archive and tree scans. GitHub and local listings keep exact paths and
+  // are not filtered here.
   const partition = partitionTree(
-    entries,
+    preserveExactPaths
+      ? entries
+      : entries.filter((entry) => pathOverLimit(entry.path, true) === null),
     preserveExactPaths,
     projectRoots,
     caseInsensitiveRoots
@@ -1871,7 +1978,7 @@ async function invokeReader(
  * from the tree; `git` is never run.
  */
 export async function scanFileTree(
-  entries: readonly FileTreeEntry[],
+  listedEntries: readonly FileTreeEntry[],
   readFile: FileTreeReader,
   options: FileTreeScanOptions
 ): Promise<FileTreeScanResult> {
@@ -1905,6 +2012,46 @@ export async function scanFileTree(
   // Linux/macOS) on both GitHub and local directory scans so `src\index.js`
   // never shadows `src/index.js`.
   const preserveExactPaths = source.kind === "github" || source.kind === "local"
+
+  // Entries and symlinks past the path limits are left out here, before any
+  // Map or Set is keyed by their paths, and reported twice: each file as a
+  // "path-too-long" skip, and the lot as one critical finding, the same one
+  // the CLI raises for such an archive entry. GitHub paths are kept as listed.
+  let entries = listedEntries
+  let symlinks = options.symlinks
+  if (source.kind !== "github") {
+    const backslashSeparates = !preserveExactPaths
+    const overLimit: Array<{ path: string; why: string }> = []
+    const withinLimits = (path: string, isFile: boolean): boolean => {
+      const why = pathOverLimit(path, backslashSeparates)
+      if (why === null) return true
+      overLimit.push({ path, why })
+      if (isFile) skip(shortenPath(path), "path-too-long")
+      return false
+    }
+    entries = listedEntries.filter((entry) =>
+      withinLimits(entry.path, entry.type !== "dir" && entry.type !== "tree")
+    )
+    if (symlinks) {
+      symlinks = new Map([...symlinks].filter(([path]) => withinLimits(path, true)))
+    }
+    if (overLimit.length > 0) {
+      const first = overLimit[0]!
+      const count = overLimit.length === 1 ? "1 entry" : `${overLimit.length.toLocaleString("en-US")} entries`
+      findings.push({
+        severity: "critical",
+        confidence: "high",
+        type: "SUPPLY_CHAIN_RISK",
+        pattern: "ARCHIVE_PATH_TRAVERSAL",
+        description:
+          `${count} with an overly long path (over ${MAX_TREE_PATH_LENGTH.toLocaleString("en-US")} characters, ` +
+          `or ${MAX_TREE_PATH_SEGMENT_LENGTH} in one name) left out of the scan. ` +
+          `Paths like these don't occur in normal repositories. First: "${shortenPath(first.path)}" (${first.why}).`,
+      })
+      patternsMatched++
+    }
+  }
+
   const partition = partitionTree(
     entries,
     preserveExactPaths,
@@ -1959,28 +2106,31 @@ export async function scanFileTree(
 
   // Symlinks the local/archive adapters report, resolved inside the tree.
   // Nothing on disk is followed.
-  const symlinks = options.symlinks
-  const canonicalSymlinks = new Map<string, string | null>()
   // First folder of every symlink, as written and canonical: a path that
   // starts elsewhere can't pass through a symlink.
   const symlinkFirstSegments = new Set<string>()
-  // Segment counts of symlink paths, as written and canonical, so a lookup
-  // only builds the prefixes that could match one.
-  const symlinkRawLengths = new Set<number>()
-  const symlinkCanonicalLengths = new Set<number>()
-  let maxSymlinkCanonicalLength = 0
+  // Symlink paths as trees of their folders, as written and canonical, so a
+  // lookup walks a path's folders once. Building each prefix that could be a
+  // symlink instead cost depth × the number of distinct symlink depths.
+  const rawSymlinkTree: SymlinkNode = { children: new Map() }
+  const canonicalSymlinkTree: SymlinkNode = { children: new Map() }
   if (symlinks) {
     for (const [k, v] of symlinks) {
-      canonicalSymlinks.set(canonicalizeRelPath(k), v)
       const first = k.split("/").filter(Boolean)[0]
       if (first !== undefined) symlinkFirstSegments.add(first)
       symlinkFirstSegments.add(`\0${firstCanonicalSegment(k)}`)
-      symlinkRawLengths.add(k.split("/").filter(Boolean).length)
-      const canonicalLength = canonicalizeRelPath(k).split("/").filter(Boolean).length
-      symlinkCanonicalLengths.add(canonicalLength)
-      maxSymlinkCanonicalLength = Math.max(maxSymlinkCanonicalLength, canonicalLength)
+      // A path as written is matched against prefixes joined from its
+      // non-empty folders, which `a//b` or `a/` never equal.
+      const rawParts = k.split("/")
+      if (!rawParts.includes("")) addSymlinkPath(rawSymlinkTree, rawParts, v)
+      addSymlinkPath(canonicalSymlinkTree, canonicalizeRelPath(k).split("/").filter(Boolean), v)
     }
   }
+  // Characters of paths looked up through symlinks so far. Each lookup costs
+  // about its path's length, so this bounds the scan's symlink work; past
+  // MAX_SYMLINK_LOOKUP_CHARS, script walks stop looking up and count as
+  // incomplete (see lookupBudgetSpent).
+  let symlinkLookupChars = 0
 
   const resolveSymlinkPath = (
     rawPath: string
@@ -1991,6 +2141,7 @@ export async function scanFileTree(
       return { resolved: rawPath, external: false, depthExceeded: false }
     }
     const findSymlinkStep = (path: string): { target: string | null; tail: string } | null => {
+      symlinkLookupChars += path.length + 1
       const segs = path.split("/").filter(Boolean)
       if (
         segs.length === 0 ||
@@ -1998,32 +2149,27 @@ export async function scanFileTree(
       ) {
         return null
       }
-      // Canonical segments of each prefix, built once and only as far as the
-      // longest canonical symlink path.
-      const canonicalParts: string[] = []
-      const canonicalCountAt: number[] = [0]
-      for (let i = 0; i < segs.length && canonicalParts.length <= maxSymlinkCanonicalLength; i++) {
-        for (const part of segs[i]!.replace(/\\/g, "/").split("/")) {
-          const canonical = canonicalizePathSegment(part)
-          if (canonical) canonicalParts.push(canonical)
+      // The longest prefix that is a symlink wins; at the same length, the
+      // path as written wins over its canonical spelling.
+      let raw: SymlinkNode | undefined = rawSymlinkTree
+      let canonical: SymlinkNode | undefined = canonicalSymlinkTree
+      let matched = 0
+      let target: string | null = null
+      for (let i = 0; i < segs.length && (raw || canonical); i++) {
+        raw = raw?.children.get(segs[i]!)
+        if (canonical) {
+          for (const part of segs[i]!.replace(/\\/g, "/").split("/")) {
+            const canonicalPart = canonicalizePathSegment(part)
+            if (canonicalPart && canonical) canonical = canonical.children.get(canonicalPart)
+          }
         }
-        canonicalCountAt[i + 1] = canonicalParts.length
+        const hit = raw?.target !== undefined ? raw : canonical?.target !== undefined ? canonical : undefined
+        if (hit) {
+          matched = i + 1
+          target = hit.target ?? null
+        }
       }
-      for (let prefixLen = segs.length; prefixLen >= 1; prefixLen--) {
-        let target: string | null | undefined
-        if (symlinkRawLengths.has(prefixLen)) {
-          const prefix = segs.slice(0, prefixLen).join("/")
-          if (symlinks.has(prefix)) target = symlinks.get(prefix)
-        }
-        const count = canonicalCountAt[prefixLen]
-        if (target === undefined && count !== undefined && symlinkCanonicalLengths.has(count)) {
-          const canonicalPrefix = canonicalParts.slice(0, count).join("/")
-          if (canonicalSymlinks.has(canonicalPrefix)) target = canonicalSymlinks.get(canonicalPrefix)
-        }
-        if (target === undefined) continue
-        return { target, tail: segs.slice(prefixLen).join("/") }
-      }
-      return null
+      return matched === 0 ? null : { target, tail: segs.slice(matched).join("/") }
     }
     let current = rawPath
     const visited = new Set<string>()
@@ -2647,8 +2793,8 @@ export async function scanFileTree(
     if (isGitFilePath(file.path)) {
       const target = extractGitFileTarget(content, file.path)
       if (target.external) {
-        const normExternal = target.external.replace(/\\/g, "/").replace(/\/+$/, "")
-        const stdMatch = normExternal.match(/(?:^|\/)\.git\/(worktrees|modules)\/(.+)$/i)
+        const normExternal = trimTrailing(target.external.replace(/\\/g, "/"), "/")
+        const stdMatch = matchStandardGitdir(normExternal)
         const stdTail = stdMatch?.[2]?.split("/") ?? []
         const isStandardLocalWorktreeOrSubmodule =
           source.kind === "local" &&
@@ -3275,7 +3421,7 @@ export async function scanFileTree(
       const canonical = source.kind !== "github"
       const names = new Set<string>()
       const byName = new Map<string, string[]>()
-      for (const path of [...blobsByPath.keys(), ...(options.symlinks?.keys() ?? [])]) {
+      for (const path of [...blobsByPath.keys(), ...(symlinks?.keys() ?? [])]) {
         const name = treeBaseName(path, canonical)
         names.add(name)
         const list = byName.get(name)
@@ -3287,6 +3433,7 @@ export async function scanFileTree(
         byName,
         canonical,
         resolverCalls: 0,
+        symlinkBudgetSpent: () => symlinkLookupChars >= MAX_SYMLINK_LOOKUP_CHARS,
         mayResolve: (path) =>
           (symlinkFirstSegments.size > 0 &&
             (symlinkFirstSegments.has(path.split("/").find(Boolean) ?? "") ||
@@ -3866,6 +4013,8 @@ interface TreeNames {
   canonical: boolean
   /** Symlink and other-spelling lookups made so far in this scan. */
   resolverCalls: number
+  /** Whether the scan's symlink lookups have used up MAX_SYMLINK_LOOKUP_CHARS. */
+  symlinkBudgetSpent: () => boolean
   /**
    * Whether a symlink or other-spelling lookup could find anything for this
    * path. Lookups that can't are skipped and don't count toward the budget.
@@ -3884,13 +4033,43 @@ interface TreeNames {
 // up. Past this, walks count as incomplete instead.
 const MAX_RESOLVER_CALLS_PER_SCAN = 20_000
 
+// Characters of paths one scan looks up through symlinks. A lookup costs
+// about its path's length, and the call budget above doesn't bound that: a
+// ref can be a long path. 20,000 lookups of 100-character paths, each passing
+// several symlinks, stay well under it; past it, walks count as incomplete.
+const MAX_SYMLINK_LOOKUP_CHARS = 32_000_000
+
+/** Whether the scan's lookup budget is spent, by count or by symlink work. */
+function lookupBudgetSpent(tree: TreeNames): boolean {
+  return tree.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN || tree.symlinkBudgetSpent()
+}
+
+interface SymlinkNode {
+  children: Map<string, SymlinkNode>
+  /** Set when the folders down to here are a symlink: its target, or `null` outside the tree. */
+  target?: string | null
+}
+
+function addSymlinkPath(tree: SymlinkNode, parts: readonly string[], target: string | null): void {
+  let node = tree
+  for (const part of parts) {
+    let child = node.children.get(part)
+    if (!child) {
+      child = { children: new Map() }
+      node.children.set(part, child)
+    }
+    node = child
+  }
+  node.target = target
+}
+
 /**
  * A shell ref as "go up `up` folders, then `rest`", so it can be joined to
  * any working dir without re-parsing. `null` for refs that can't name a file
  * in the tree (absolute, `~`, URLs).
  */
 function splitShellRef(raw: string): { up: number; rest: string } | null {
-  const target = raw.replace(/\\+$/, "")
+  const target = trimTrailing(raw, "\\")
   if (!target || /^[-/~$]/.test(target) || target.includes("://")) return null
   let up = 0
   const segments: string[] = []
@@ -3932,7 +4111,7 @@ function lastCanonicalSegment(path: string): string {
 }
 
 function treeBaseName(path: string, canonical: boolean): string {
-  const trimmed = path.replace(/\/+$/, "")
+  const trimmed = trimTrailing(path, "/")
   const base = trimmed.slice(trimmed.lastIndexOf("/") + 1)
   return canonical ? canonicalizePathSegment(base) : base
 }
@@ -4140,7 +4319,7 @@ function localScriptClosureInvocations(
     if (!resolvePath) return undefined
     if (treeInfo) {
       if (!treeInfo.mayResolve(candidate)) return undefined
-      if (treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) {
+      if (lookupBudgetSpent(treeInfo)) {
         truncated = true
         refused = true
         return undefined
@@ -4362,7 +4541,7 @@ function localScriptClosureInvocations(
                   }
                 }
               }
-              if (treeInfo && treeInfo.resolverCalls >= MAX_RESOLVER_CALLS_PER_SCAN) {
+              if (treeInfo && lookupBudgetSpent(treeInfo)) {
                 // A lookup is needed and the budget is spent: this working
                 // dir's result is partial, and the rest would be refused too.
                 truncated = true
@@ -5385,7 +5564,49 @@ const COMMENT_PATTERNS: Record<string, RegExp[]> = {
   python: [/#(.*)$/gm, /"""[\s\S]*?"""/g, /'''[\s\S]*?'''/g],
   shell: [/#(.*)$/gm],
   powershell: [/#(.*)$/gm, /<#[\s\S]*?#>/g],
-  batch: [/(?:^|\n)\s*REM\s+(.*)$/gim, /(?:^|\n)\s*::(.*)$/gm],
+}
+
+/**
+ * What `content.match(/(?:^|\n)\s*REM\s+(.*)$/gim)` (or, for `"::"`,
+ * `/(?:^|\n)\s*::(.*)$/gm`) returns. The regexes retry from every line break
+ * in a run of blank lines that ends in something else, which is quadratic in
+ * the length of the run. Every start inside one whitespace run reaches the
+ * same first non-space character, so one try per run decides them all.
+ */
+function batchComments(content: string, marker: "REM" | "::"): string[] {
+  const comments: string[] = []
+  let from = 0
+  while (from <= content.length) {
+    // A match starts at a line start (`^` with `m`) or at a `\n`.
+    let start = from
+    while (
+      start <= content.length &&
+      !(start === 0 || isLineTerminator(content[start - 1]) || content[start] === "\n")
+    ) {
+      start++
+    }
+    if (start > content.length) break
+    let markerAt = start
+    while (markerAt < content.length && isRegexWhitespace(content[markerAt])) markerAt++
+    let end = -1
+    if (marker === "::") {
+      if (content.startsWith("::", markerAt)) end = markerAt + 2
+    } else if (
+      content.slice(markerAt, markerAt + 3).toUpperCase() === "REM" &&
+      isRegexWhitespace(content[markerAt + 3])
+    ) {
+      end = markerAt + 4
+      while (end < content.length && isRegexWhitespace(content[end])) end++
+    }
+    if (end === -1) {
+      from = markerAt + 1
+      continue
+    }
+    while (end < content.length && !isLineTerminator(content[end])) end++
+    comments.push(content.slice(start, end))
+    from = end
+  }
+  return comments
 }
 
 interface LanguageAnalysis {
@@ -5409,11 +5630,14 @@ function extractComments(content: string, fileExtension: string): string[] {
   else if ([".ps1"].includes(fileExtension)) language = "powershell"
   else if ([".bat", ".cmd"].includes(fileExtension)) language = "batch"
 
-  if (!language || !COMMENT_PATTERNS[language]) return comments
-
-  for (const pattern of COMMENT_PATTERNS[language]!) {
-    const matches = content.match(pattern)
-    if (matches) comments.push(...matches)
+  if (language === "batch") {
+    comments.push(...batchComments(content, "REM"), ...batchComments(content, "::"))
+  } else {
+    if (!language || !COMMENT_PATTERNS[language]) return comments
+    for (const pattern of COMMENT_PATTERNS[language]!) {
+      const matches = content.match(pattern)
+      if (matches) comments.push(...matches)
+    }
   }
 
   return comments

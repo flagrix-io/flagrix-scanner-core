@@ -77,8 +77,23 @@ function regexCanStartAfter(before: string): boolean {
   const trimmed = before.trimEnd()
   if (trimmed === "") return true
   if (REGEX_ALLOWED_AFTER_CHAR.has(trimmed.slice(-1)!)) return true
-  const word = trimmed.match(/[A-Za-z_$][A-Za-z0-9_$]*$/)?.[0]
+  const word = trailingWord(trimmed)
   return word !== undefined && REGEX_ALLOWED_AFTER_WORD.has(word)
+}
+
+const WORD_CHAR = /[A-Za-z0-9_$]/
+const DIGIT = /[0-9]/
+
+/**
+ * What `/[A-Za-z_$][A-Za-z0-9_$]*$/` matches at the end of `text`. The regex is
+ * tried again from every character of a long identifier run that doesn't
+ * reach the end (`aaaa…a)`), which is quadratic; this walks the run once.
+ */
+function trailingWord(text: string): string | undefined {
+  let start = text.length
+  while (start > 0 && WORD_CHAR.test(text[start - 1]!)) start--
+  while (start < text.length && DIGIT.test(text[start]!)) start++
+  return start < text.length ? text.slice(start) : undefined
 }
 
 /** End index (exclusive, incl. flags) of a regex literal starting at `start`, or -1. */
