@@ -69,6 +69,24 @@ describe("content checks on crafted input", () => {
     ["`new Function(` repeated with no `)`", { "src/a.js": "new Function(".repeat(11_500) }],
     ["`fs.read(` repeated with no `)`", { "src/a.js": "fs.read(".repeat(8_500) }],
     ["`unlink(` repeated with no `)` (destructive delete check)", { "src/a.js": "unlink(".repeat(14_300) }],
+    ["`function` followed by spaces in a font file", { "fonts/a.woff2": `function${" ".repeat(40_000)}` }],
+    ["lines of `onKey(` with no `)` in a file with a key listener", {
+      "src/a.js": `document.addEventListener("keydown", onKey)\n${"\nonKey(".repeat(15_000)}`,
+    }, {
+      signatures: {
+        ...NO_RULES,
+        yaraRules: [{
+          id: "EXFIL_KEYLOGGER",
+          name: "Key listener",
+          pattern: "keydown",
+          description: "A key listener.",
+          tags: [],
+          severity: "high",
+          context: "keyboard-capture",
+        }],
+      },
+    }],
+    ["`Edge` repeated inside a `readFile(` call", { "src/a.js": `fs.readFile(Chrome${"Edge".repeat(19_500)}` }],
     ["`/*` repeated with no `*/`", { "src/a.js": "/*a".repeat(50_000) }],
     ["`<#` repeated with no `#>`", { "tools/a.ps1": "<#a".repeat(55_000) }],
     // In Python: in JavaScript, regex-literal masking blanks a `/* … */` first.

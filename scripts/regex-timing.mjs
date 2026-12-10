@@ -16,7 +16,10 @@
  * can match, then one piece of it (a literal run, a character a class allows,
  * one branch of an alternation) repeated, with no ending, so the match fails
  * at the end. The repeated prefixes, alternating separators and near-matches
- * that trip backtracking regexes all have this shape.
+ * that trip backtracking regexes all have this shape. Prefixes come from one
+ * string the pattern could match per branch of each alternation, so a slow
+ * second branch, like `unlink(` repeated in `rm -rf …|unlink\(…`, is tried
+ * too.
  *
  * Each pattern runs in its own child process, killed after 60 s. Every shape
  * runs at 8k characters; the slowest are rerun at 16k and 100k, and the
@@ -41,6 +44,7 @@ const GUARD_MS = 60_000
 const PROBE = 8_000
 const SIZES = [16_000, 100_000, 1_000_000]
 const MAX_SHAPES = 4000
+const MAX_BRANCH_SKELETONS = 40
 
 /**
  * Super-linear on their own, but only ever run on input of bounded length,
@@ -50,6 +54,10 @@ const BOUNDED_INPUT = new Map([
   [
     String.raw`\b(?:send|post|emit|upload|transmit|report|collect|capture|record|store|save)\w*\s*\([^)]*\b[A-Za-z_$][\w$]*\.(?:key|code|keyCode|which)\b`,
     "keyboard sink: run only on one listener's handler, at most 2,000 characters (MAX_KEYBOARD_HANDLER_CHARS)",
+  ],
+  [
+    String.raw`"((?:[^"\\]|\\.)*)"`,
+    "MCP args: run only on the text inside one `\"args\": [...]`, at most 500 characters (RUNTIME_ARGS_FORM)",
   ],
 ])
 
@@ -248,7 +256,8 @@ export function buildShapes(source, flags) {
   // Skeleton: one string the pattern could match, taking the first branch of
   // each alternation and, for each repeat, its smallest count ("min") or its
   // smallest non-zero one ("one"). Cuts mark where each node starts and ends.
-  const skeletonOf = (mode) => {
+  // `choice` picks another branch at one alternation: [node, branch index].
+  const skeletonOf = (mode, choice = null) => {
     const bounds = new Set([0])
     let skeleton = ""
     const walk = (node) => {
@@ -263,7 +272,7 @@ export function buildShapes(source, flags) {
         walk(node.child)
       } else if (node.t === "alt") {
         const start = skeleton.length
-        walk(node.alts[0])
+        walk(choice && choice[0] === node ? node.alts[choice[1]] : node.alts[0])
         pieces.add(skeleton.slice(start))
         for (const alt of node.alts.slice(1, 30)) {
           const save = skeleton
@@ -280,7 +289,24 @@ export function buildShapes(source, flags) {
     walk(tree)
     return { skeleton, cuts: [...bounds].sort((a, b) => a - b) }
   }
+  // Every alternation, found before any skeleton is built.
+  const alternations = []
+  const collect = (node) => {
+    if (node.t === "alt") {
+      alternations.push(node)
+      node.alts.forEach(collect)
+    } else if (node.t === "seq") node.items.forEach(collect)
+    else if (node.t === "group" || node.t === "q") collect(node.child)
+  }
+  collect(tree)
   const skeletons = [skeletonOf("one"), skeletonOf("min")]
+  // Then one skeleton per other branch, in pattern order, up to a cap so a
+  // rule with many alternatives stays within MAX_SHAPES.
+  for (const alt of alternations) {
+    for (let k = 1; k < Math.min(alt.alts.length, 30) && skeletons.length < MAX_BRANCH_SKELETONS; k++) {
+      skeletons.push(skeletonOf("one", [alt, k]))
+    }
+  }
   const prefixes = new Set()
   for (const { skeleton, cuts } of skeletons) {
     for (let a = 0; a < cuts.length; a++) {

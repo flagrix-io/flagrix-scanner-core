@@ -5468,8 +5468,11 @@ function scanPythonDeps(
 
 // ─── Masqueraded scripts ──────────────────────────────────────────────────────
 
+// `function\s*(?:\w+\s*)?\(` matches what `function\s*\w*\s*\(` did, with one
+// way to split a run of spaces: the other split them every way before
+// failing, 17 s for `function` and 100,000 spaces.
 const SCRIPT_TOKENS =
-  /\b(?:require\s*\(|import\s+[\w{*]|function\s*\w*\s*\(|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|eval\s*\(|new\s+Function|module\.exports|process\.env|child_process)/g
+  /\b(?:require\s*\(|import\s+[\w{*]|function\s*(?:\w+\s*)?\(|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|eval\s*\(|new\s+Function|module\.exports|process\.env|child_process)/g
 /** Bytes either side of a script token that have to read as text too. */
 const SCRIPT_TEXT_WINDOW = 256
 
