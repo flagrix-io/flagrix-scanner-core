@@ -1656,7 +1656,10 @@ export interface PlannedTreeSelection {
 }
 
 export interface PlanTreeSelectionOptions {
-  /** Keep literal backslashes and leading `./` as in POSIX local/GitHub paths. */
+  /**
+   * Keep literal backslashes and leading `./` as in POSIX local/GitHub paths.
+   * Paths past the limits are then kept too; see planTreeSelection.
+   */
   preserveExactPaths?: boolean
   /** Subfolder paths inside the tree that also count as project roots. */
   projectRoots?: readonly string[]
@@ -1870,9 +1873,11 @@ export function planTreeSelection(
     typeof optionsOrPreserveExactPaths === "boolean"
       ? false
       : optionsOrPreserveExactPaths.caseInsensitiveRoots ?? false
-  // Paths past the limits are never planned: scanFileTree leaves them out of
-  // archive and tree scans. GitHub and local listings keep exact paths and
-  // are not filtered here.
+  // Archive-style listings drop paths past the limits here, with `\` as a
+  // folder break, as scanFileTree does for archive and tree scans. Listings
+  // with exact paths aren't filtered here, because this can't tell a GitHub
+  // listing from a local one. scanFileTree keeps every GitHub path, but still
+  // leaves out a local path past the limits (there `\` is part of a name).
   const partition = partitionTree(
     preserveExactPaths
       ? entries
