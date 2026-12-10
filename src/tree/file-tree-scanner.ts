@@ -414,19 +414,42 @@ function runsOffHost(
     COMPOSE_FILE.test(matchPath)
   )
 }
-// An interpreter must stand as its own command word (not after `.`, `-`, or
-// word chars like `./lint.sh` or `my-sh`) and stay on one line with its flags
-// and target so a line ending in an interpreter name can't swallow the next.
-const RUNTIME_INVOCATION =
-  /(?<![^\s"'`/\\;|&(!])(?:nodejs|node|bun|deno[ \t]+run|tsx|ts-node)((?:[ \t]+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)[ \t]+\\?["']?([^\s"'`&|;<>()]+)/g
-const SCRIPT_INTERPRETER_INVOCATION =
-  /(?<![^\s"'`/\\;|&(!])(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:[ \t]+-{1,2}[\w-]+(?:=[^\s"'`]*)?)*)[ \t]+\\?["']?([^\s"'`&|;<>()]+)/g
+// Word boundary before command names: reject `.`, `-`, and word chars (so
+// `./lint.sh` and `my-sh` don't match), while allowing shell syntax (`)`, `=`,
+// `;`, `&`, `|`, `{`, `}`), paths (`/`), and Markdown punctuation (`*`, `:`).
+const CMD_WORD_START = String.raw`(?<![\w.\-])`
+// Equivalent to `(?:(?<![\w.\-])|(?<=\\[nrt]))`, written without a top-level
+// alternation so V8 keeps prefix scanning: also allows JSON-escaped `\n`, `\r`,
+// and `\t` right before a command inside raw JSON configs.
+const CMD_OR_JSON_START = String.raw`(?<![a-mo-qsu-zA-Z0-9_.\-])(?<!(?<!\\)[nrt])`
+// Same-line whitespace gap: at least one space or tab, accepting POSIX shell
+// `\<newline>` continuations (and JSON-escaped `\\\n`), never a bare newline.
+const SAME_LINE_GAP = String.raw`(?:(?:\\\r?\n|\\\\(?:\\r)?\\n)*[ \t]+(?:(?:\\\r?\n|\\\\(?:\\r)?\\n)[ \t]*)*)`
+// Flag value or path token: stops before whitespace, delimiters, shell
+// continuations (`\<newline>`), and JSON-escaped `\n`/`\r`/`\t`/`\"`/`\'`.
+const FLAG_VALUE_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))*`
+const TARGET_PATH_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`&|;<>()\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))+`
+// Prose configs (Markdown/text/reST docs and coding-agent instruction/rule
+// files) where soft line wraps belong to the same sentence or paragraph.
+const PROSE_CONFIG_FILE = /\.(?:md|mdc|txt|rst)$|(?:^|\/)\.?[a-z0-9_-]*rules$/i
+
+const RUNTIME_INVOCATION = new RegExp(
+  String.raw`${CMD_OR_JSON_START}(?:nodejs|node|bun|deno${SAME_LINE_GAP}run|tsx|ts-node)((?:${SAME_LINE_GAP}-{1,2}[\w-]+(?:=${FLAG_VALUE_CHARS})?)*)${SAME_LINE_GAP}(?:\\?["'])?(${TARGET_PATH_CHARS})`,
+  "g"
+)
+const SCRIPT_INTERPRETER_INVOCATION = new RegExp(
+  String.raw`${CMD_OR_JSON_START}(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:${SAME_LINE_GAP}-{1,2}[\w-]+(?:=${FLAG_VALUE_CHARS})?)*)${SAME_LINE_GAP}(?:\\?["'])?(${TARGET_PATH_CHARS})`,
+  "g"
+)
 // `node -e <code>` / `-p` / `sh -c` / `python -c` take inline code, not a file.
-const INLINE_CODE_FLAG = /(?:^|\s)(?:-[cepm]|--eval|--print|--command)(?:\s|=|$)/
+const INLINE_CODE_FLAG =
+  /(?:^|\s|\\\\(?:\\r)?\\n)(?:-[cepm]|--eval|--print|--command)(?:\s|=|\\\r?\n|\\\\(?:\\r)?\\n|$)/
 const RUNTIME_ARGS_FORM =
   /"command"\s*:\s*"(node|nodejs|bun|deno|tsx|ts-node|(?:ba|z|da)?sh|python3?|ruby|perl)"\s*,\s*"args"\s*:\s*\[([^\]]{1,500})\]/g
-const DIRECT_LOCAL_SCRIPT_CMD =
-  /"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)[^\s"'`&|;<>()]+)"/g
+const DIRECT_LOCAL_SCRIPT_CMD = new RegExp(
+  String.raw`"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)${TARGET_PATH_CHARS})"`,
+  "g"
+)
 const SHELL_RELATIVE_SCRIPT =
   /(?:^|[\n;&|])[ \t]*(?:(?:source|\.)[ \t]+)?\\?["']?(\.\/[^\s"'`&|;<>()]+)["']?/g
 // Variables that name the folder a config runs from (VS Code, Claude Code).
@@ -482,6 +505,56 @@ function defaultConfigBaseDir(configPath: string, caseInsensitive = false): stri
   return configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
 }
 
+function isProseConfig(configPath: string, isShellLike: boolean): boolean {
+  if (isShellLike) return false
+  return README_CONFIG.test(configPath) || PROSE_CONFIG_FILE.test(configPath)
+}
+
+function isNonBlankLineRange(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i)
+    if (code !== 32 && code !== 9 && code !== 13) return true
+  }
+  return false
+}
+
+function joinProseWrappedLines(text: string): string {
+  const firstNl = text.indexOf("\n")
+  if (firstNl === -1) return text
+  let out = ""
+  let sliceStart = 0
+  let lineStart = 0
+  let prevNonBlank = isNonBlankLineRange(text, 0, firstNl)
+  let prevNl = firstNl
+  while (true) {
+    const nextLineStart = prevNl + 1
+    const nextNl = text.indexOf("\n", nextLineStart)
+    const lineEnd = nextNl === -1 ? text.length : nextNl
+    const currNonBlank = isNonBlankLineRange(text, nextLineStart, lineEnd)
+    if (prevNonBlank && currNonBlank) {
+      const cutEnd = prevNl > lineStart && text.charCodeAt(prevNl - 1) === 13 ? prevNl - 1 : prevNl
+      out += text.slice(sliceStart, cutEnd) + " "
+      sliceStart = nextLineStart
+    }
+    if (nextNl === -1) break
+    lineStart = nextLineStart
+    prevNonBlank = currNonBlank
+    prevNl = nextNl
+  }
+  return sliceStart === 0 ? text : out + text.slice(sliceStart)
+}
+
+function extractInvocationTargets(text: string, rawTargets: string[]): void {
+  for (const match of text.matchAll(RUNTIME_INVOCATION)) {
+    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+    rawTargets.push(match[2]!)
+  }
+  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
+    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+    rawTargets.push(match[2]!)
+  }
+}
+
 function extractRawCommandTargets(
   content: string,
   configPath: string,
@@ -495,14 +568,7 @@ function extractRawCommandTargets(
   const cleaned = isShellLike ? stripShellCommentLines(content) : content
   const text = cleaned.replace(PROJECT_DIR_VARIABLE, ".")
   const rawTargets: string[] = []
-  for (const match of text.matchAll(RUNTIME_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
-    rawTargets.push(match[2]!)
-  }
-  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
-    rawTargets.push(match[2]!)
-  }
+  extractInvocationTargets(text, rawTargets)
   for (const match of text.matchAll(RUNTIME_ARGS_FORM)) {
     const arg = firstScriptArg(match[2]!, match[1]!)
     if (arg) rawTargets.push(arg)
@@ -513,6 +579,11 @@ function extractRawCommandTargets(
   if (isShellLike) {
     for (const match of text.matchAll(SHELL_RELATIVE_SCRIPT)) {
       rawTargets.push(match[1]!)
+    }
+  } else if (isProseConfig(configPath, false)) {
+    const joined = joinProseWrappedLines(text)
+    if (joined !== text) {
+      extractInvocationTargets(joined, rawTargets)
     }
   }
   return rawTargets
@@ -658,12 +729,16 @@ function resolveRepoPath(base: string, raw: string): string | null {
 }
 
 // `git config [--local] core.hooksPath <dir>`. Git config keys ignore case.
-const GIT_CONFIG_HOOKS_PATH =
-  /(?<![^\s"'`/\\;|&(!])git[ \t]+config[ \t]+(?:-{1,2}[\w-]+[ \t]+)*core\.hooksPath[ \t]+["']?([^\s"'`&|;<>()]+)/gi
+const GIT_CONFIG_HOOKS_PATH = new RegExp(
+  String.raw`${CMD_WORD_START}git${SAME_LINE_GAP}config${SAME_LINE_GAP}(?:-{1,2}[\w-]+${SAME_LINE_GAP})*core\.hooksPath${SAME_LINE_GAP}["']?(${TARGET_PATH_CHARS})`,
+  "gi"
+)
 // `husky <dir>` (v9) and `husky install <dir>` (v4–8) set core.hooksPath to
 // <dir>. Bare `husky` / `husky install` mean `.husky`, already a config.
-const HUSKY_HOOKS_DIR =
-  /(?<![^\s"'`/\\;|&(!])husky(?:[ \t]+install)?[ \t]+(?!(?:install|init|add|set|uninstall)\b|-)["']?([^\s"'`&|;<>()]+)/g
+const HUSKY_HOOKS_DIR = new RegExp(
+  String.raw`${CMD_WORD_START}husky(?:${SAME_LINE_GAP}install)?${SAME_LINE_GAP}(?!(?:install|init|add|set|uninstall)\b|-)["']?(${TARGET_PATH_CHARS})`,
+  "g"
+)
 
 /**
  * Repo folders that a package.json script points `core.hooksPath` at,
@@ -3534,6 +3609,11 @@ const PM_BUILTIN_SUBCOMMANDS = new Set([
   "ls", "why", "info", "view", "run", "help", "cache", "store", "prune", "dedupe",
 ])
 
+const PACKAGE_SCRIPT_REF = new RegExp(
+  String.raw`${CMD_WORD_START}(?:npm${SAME_LINE_GAP}run(?:-script)?|(?:pnpm|yarn)(?:${SAME_LINE_GAP}run)?)${SAME_LINE_GAP}([A-Za-z0-9:._-]+)`,
+  "g"
+)
+
 /**
  * Extract `package.json` script names invoked from a shell hook via
  * `npm run <name>`, `pnpm [run] <name>`, or `yarn [run] <name>`.
@@ -3541,9 +3621,7 @@ const PM_BUILTIN_SUBCOMMANDS = new Set([
 function extractPackageScriptRefs(content: string): string[] {
   const cleaned = stripShellCommentLines(content)
   const names = new Set<string>()
-  for (const match of cleaned.matchAll(
-    /(?<![^\s"'`/\\;|&(!])(?:npm[ \t]+run(?:-script)?|(?:pnpm|yarn)(?:[ \t]+run)?)[ \t]+([A-Za-z0-9:._-]+)/g
-  )) {
+  for (const match of cleaned.matchAll(PACKAGE_SCRIPT_REF)) {
     const name = match[1]!
     if (!name.startsWith("-") && !PM_BUILTIN_SUBCOMMANDS.has(name)) {
       names.add(name)
