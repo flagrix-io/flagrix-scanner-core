@@ -134,6 +134,8 @@ const result = await scanFileTree(entries, readFile, {
 
 In a local folder or a hand-built archive it also reads `.git/hooks/*`, `.git/config`, `.git/config.worktree`, `.git/modules/**/config`, `.git/worktrees/*/config.worktree`, bare repo configs, `.git` gitfiles and in-tree `[include]`/`[includeIf]` targets as plain files; `git` is never run. `git clone` creates a fresh `.git/` and never copies the remote's hooks or config, and GitHub's Download ZIP has no `.git/` at all, so this is for zips passed around on Dropbox, Drive or email, and for folders someone already unpacked.
 
+When a project sits inside a subfolder (such as an archive with a loose `README.md` next to `proj/`, or an unpacked parent directory), pass `projectRoots: ["proj"]` using `/` separators. Root-only checks — npm 12 `.npm-extension.{mjs,cjs}`, root `package.json` scripts run by git hooks, `.github/` configs, read priority, root `.git` redirects, and `isExecutedConfig` — then also apply under that folder. Every path keeps its real location, so relative `../` references still resolve. Archive scans (`source.kind: "archive"`) ignore case and Windows trailing dots/spaces in each root and leaf name. `planTreeSelection(entries, mode, { projectRoots, caseInsensitiveRoots })`, `isConfigFile(path, projectRoots, options)`, and `isExecutedConfig(path, projectRoots, options)` accept the same matching options.
+
 The package also ships standalone `scoreLinkedInProfile` and `scanPdfBytes` / `scanPdfFromUrl` scanners. These aren't wired into the current Flagrix extension (which is GitHub-only) or backed by rules in flagrix-detection-rules — they're available for anyone building on the library, but should be treated as unmaintained until that changes.
 
 ## GitHub API rate limits
