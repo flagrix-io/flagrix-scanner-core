@@ -129,14 +129,21 @@ const GIT_HOOK_NAME = GIT_HOOK_NAME_CI
  * a manifest naming many folders cannot spend a caller's request budget.
  */
 export const MAX_HOOKS_PATH_FILES = 30
-// Hook refs resolved per repo, weighted by the repo's folder depth since
-// each lookup walks the path's folders: 500,000 targets from the tree root,
-// 250,000 from repos one folder down. One repo may use at most half of
-// what's left, so a single deep repo can't shut the others out.
+// Work allowed per scan for resolving shared hooks' refs from each repo
+// that uses them. Resolving a ref walks its folders and the repo's, so a ref
+// costs `hookOriginCost` of the repo plus `pathCost` of the ref: `./x/run.sh`
+// costs 4 from the tree root and about 110 from a repo 100 folders deep.
+// One repo may use at most half of what's left, so a single deep repo can't
+// shut the others out.
 const MAX_HOOK_ORIGIN_TARGETS = 500_000
 
+// Folders in a path, plus one per 64 characters for long folder names.
+function pathCost(path: string): number {
+  return (path ? path.split("/").length : 0) + Math.floor(path.length / 64)
+}
+
 function hookOriginCost(originRoot: string): number {
-  return originRoot ? originRoot.split("/").length + 1 : 1
+  return pathCost(originRoot) + 1
 }
 
 const ENVRC_FILE = /(?:^|\/)\.envrc$/
@@ -2091,26 +2098,45 @@ export async function scanFileTree(
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
     }
   }
-  // Whether a repo's targets for a hook are worked out, decided once per
-  // hook and repo and charged once, though two passes use the answer. The
-  // charge counts the hook's distinct refs as written, so it doesn't depend
-  // on the repo: refs that climb out of the tree root or resolve to the same
-  // file still cost a lookup from every repo. A repo that doesn't fit is
-  // skipped before its targets are worked out.
-  const hookRefCounts = new Map<string, number>()
+  // A hook's distinct refs as written, read once per hook. Each repo
+  // resolves only this list from its own folder, so its work doesn't grow
+  // with the hook's length or with repeated refs.
+  const hookRefs = new Map<string, { content: string; refs: string[]; cost: number }>()
+  const hookRefsFor = (hookPath: string, content: string) => {
+    let entry = hookRefs.get(hookPath)
+    if (!entry || entry.content !== content) {
+      const refs = [...new Set(extractRawCommandTargets(content, hookPath, true))]
+      let cost = 0
+      for (const ref of refs) cost += pathCost(ref)
+      entry = { content, refs, cost }
+      hookRefs.set(hookPath, entry)
+    }
+    return entry
+  }
+  // Same as `extractCommandTargets(content, hookPath, true, originRoot)`.
+  const hookTargetsForOrigin = (refs: readonly string[], originRoot: string): string[] => {
+    const targets = new Set<string>()
+    for (const raw of refs) {
+      const path = resolveRepoPath(originRoot, raw)
+      if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+    }
+    return [...targets]
+  }
+  // Whether a repo's targets for a hook are worked out. A repo costs each
+  // distinct ref once from its folder (see `MAX_HOOK_ORIGIN_TARGETS`), so
+  // refs that climb out of the tree root or resolve to the same file still
+  // count, and so does a ref's length. A repo that doesn't fit is skipped
+  // before its targets are worked out. The two passes below usually see
+  // different repos; each pair is still decided and charged only once.
   const hookOriginDecisions = new Map<string, boolean>()
   const hookOriginAllowed = (hookPath: string, content: string, originRoot: string): boolean => {
     const key = `${hookPath}\0${originRoot}`
     let allowed = hookOriginDecisions.get(key)
     if (allowed === undefined) {
-      let count = hookRefCounts.get(hookPath)
-      if (count === undefined) {
-        count = new Set(extractRawCommandTargets(content, hookPath, true)).size
-        hookRefCounts.set(hookPath, count)
-      }
-      const cost = count * hookOriginCost(originRoot)
-      allowed = cost <= hookOriginTargetBudget / 2
-      if (allowed) hookOriginTargetBudget -= cost
+      const { refs, cost } = hookRefsFor(hookPath, content)
+      const total = refs.length * hookOriginCost(originRoot) + cost
+      allowed = total <= hookOriginTargetBudget / 2
+      if (allowed) hookOriginTargetBudget -= total
       hookOriginDecisions.set(key, allowed)
     }
     if (!allowed) hooksWithSkippedOrigins.add(hookPath)
@@ -2125,7 +2151,7 @@ export async function scanFileTree(
       if (!skippedBefore) addTreeRootHookTargets(hookPath, content)
       return
     }
-    const rawTargets = extractCommandTargets(content, hookPath, true, originRoot)
+    const rawTargets = hookTargetsForOrigin(hookRefsFor(hookPath, content).refs, originRoot)
     if (rawTargets.length === 0) return
     const invocations: LocalScriptInvocation[] = []
     const seenResolved = new Set<string>()
@@ -2583,7 +2609,7 @@ export async function scanFileTree(
               skippedOrigins = true
               continue
             }
-            for (const target of extractCommandTargets(content, file.path, true, originRoot)) {
+            for (const target of hookTargetsForOrigin(hookRefsFor(file.path, content).refs, originRoot)) {
               addResolvedTarget(target, originRoot)
             }
           }
