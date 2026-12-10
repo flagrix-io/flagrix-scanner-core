@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { scanFileTree } from "../src/index"
+import { scanFileTree, planTreeSelection } from "../src/index"
 import { scanPdfBytes } from "../src/pdf/pdf-scanner"
 import { hasDollarCall, localImportPaths, maskExceptInlineScripts } from "../src/tree/file-tree-scanner"
 import type {
@@ -416,6 +416,49 @@ describe("files in test folders that something runs", () => {
       "tests/task.mjs": "// inert", "tests/task/index.js": 2 * MB,
     })
     expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/index.js")
+  })
+
+  it("charges directory metadata to the per-file request budget", async () => {
+    const files: Record<string, string> = { "package.json": pkg({ scripts: {
+      postinstall: Array.from({ length: 400 }, (_, i) => `node dirs/d${i}`).join(" && "),
+    } }) }
+    for (let i = 0; i < 400; i++) files[`dirs/d${i}/package.json`] = "{}"
+    const reads = new Set<string>()
+    await scanFileTree(Object.entries(files).map(([path, value]) => ({ path, size: value.length })), (entry) => {
+      reads.add(entry.path); return files[entry.path]!
+    }, { signatures: NO_RULES, budgetMode: "per-file" })
+    const plan = planTreeSelection(Object.keys(files).map((path) => ({ path })), "per-file")
+    expect(reads.size).toBeLessThanOrEqual(plan.configs.length + plan.sources.length + 10)
+  })
+  it("accounts for failed directory metadata found through a Git package script", async () => {
+    const files: Record<string, string> = {
+      "package.json": pkg({ scripts: { demo: "node zz/task" } }),
+      ".husky/pre-commit": "npm run demo",
+      "zz/task/package.json": "{}",
+    }
+    for (let i = 0; i < 250; i++) files[`a${i}/package.json`] = "{}"
+    const result = await scanFileTree(Object.entries(files).map(([path, value]) => ({ path, size: value.length })), (entry) => {
+      return entry.path === "zz/task/package.json" ? null : files[entry.path]!
+    }, { signatures: NO_RULES, budgetMode: "per-file" })
+    expect(result.scanSummary.complete).toBe(false)
+    expect(result.scanSummary.incompleteReason).toBe("fetch-errors")
+  })
+  it.each(["node tests/task", "env node tests/task"])("does not prefer a bare directory index for %s", async (command) => {
+    const result = await scan({ "package.json": pkg({ scripts: { postinstall: command } }),
+      "tests/task/index": "// inert", "tests/task/index.js": 2 * MB })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/index.js")
+  })
+  it("prepares directory metadata for a hook origin discovered later", async () => {
+    const result = await scan({
+      "hooks/pre-commit": "node tests/task",
+      "a/.git/config": "[core]\n hooksPath = ../hooks\n",
+      "b/.git": "gitdir: ../gd\n",
+      "gd/config": "[include]\n path = inc\n",
+      "gd/inc": "[core]\n hooksPath = ../hooks\n",
+      "b/tests/task/package.json": JSON.stringify({ main: "entry.cjs" }),
+      "b/tests/task/entry.cjs": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("b/tests/task/entry.cjs")
   })
 
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
