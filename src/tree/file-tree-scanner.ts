@@ -129,7 +129,7 @@ const GIT_HOOK_NAME = GIT_HOOK_NAME_CI
  * a manifest naming many folders cannot spend a caller's request budget.
  */
 export const MAX_HOOKS_PATH_FILES = 30
-// Hook targets resolved per repo, weighted by the repo's folder depth since
+// Hook refs resolved per repo, weighted by the repo's folder depth since
 // each lookup walks the path's folders: 500,000 targets from the tree root,
 // 250,000 from repos one folder down. One repo may use at most half of
 // what's left, so a single deep repo can't shut the others out.
@@ -2091,46 +2091,42 @@ export async function scanFileTree(
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
     }
   }
-  // Targets each hook names, counted once from the tree root, so a repo
-  // that can't fit its share is skipped before its targets are worked out.
-  const hookTargetCounts = new Map<string, number>()
-  const hookOriginFits = (hookPath: string, content: string, originRoot: string): boolean => {
-    let count = hookTargetCounts.get(hookPath)
-    if (count === undefined) {
-      count = extractCommandTargets(content, hookPath, true).length
-      hookTargetCounts.set(hookPath, count)
+  // Whether a repo's targets for a hook are worked out, decided once per
+  // hook and repo and charged once, though two passes use the answer. The
+  // charge counts the hook's distinct refs as written, so it doesn't depend
+  // on the repo: refs that climb out of the tree root or resolve to the same
+  // file still cost a lookup from every repo. A repo that doesn't fit is
+  // skipped before its targets are worked out.
+  const hookRefCounts = new Map<string, number>()
+  const hookOriginDecisions = new Map<string, boolean>()
+  const hookOriginAllowed = (hookPath: string, content: string, originRoot: string): boolean => {
+    const key = `${hookPath}\0${originRoot}`
+    let allowed = hookOriginDecisions.get(key)
+    if (allowed === undefined) {
+      let count = hookRefCounts.get(hookPath)
+      if (count === undefined) {
+        count = new Set(extractRawCommandTargets(content, hookPath, true)).size
+        hookRefCounts.set(hookPath, count)
+      }
+      const cost = count * hookOriginCost(originRoot)
+      allowed = cost <= hookOriginTargetBudget / 2
+      if (allowed) hookOriginTargetBudget -= cost
+      hookOriginDecisions.set(key, allowed)
     }
-    return count * hookOriginCost(originRoot) <= hookOriginTargetBudget / 2
+    if (!allowed) hooksWithSkippedOrigins.add(hookPath)
+    return allowed
   }
   const extractAndQueueHookTargetsForOrigin = (hookPath: string, originRoot: string) => {
     if (!shouldTrackHookOriginTargets) return
     const content = readContentByPath.get(hookPath)
-    if (hookOriginTargetBudget <= 0) {
-      if (!hooksWithSkippedOrigins.has(hookPath)) {
-        hooksWithSkippedOrigins.add(hookPath)
-        if (content !== undefined) addTreeRootHookTargets(hookPath, content)
-      }
-      return
-    }
     if (content === undefined) return
-    if (!hookOriginFits(hookPath, content, originRoot)) {
-      if (!hooksWithSkippedOrigins.has(hookPath)) {
-        hooksWithSkippedOrigins.add(hookPath)
-        addTreeRootHookTargets(hookPath, content)
-      }
+    const skippedBefore = hooksWithSkippedOrigins.has(hookPath)
+    if (!hookOriginAllowed(hookPath, content, originRoot)) {
+      if (!skippedBefore) addTreeRootHookTargets(hookPath, content)
       return
     }
     const rawTargets = extractCommandTargets(content, hookPath, true, originRoot)
     if (rawTargets.length === 0) return
-    const cost = rawTargets.length * hookOriginCost(originRoot)
-    if (cost > hookOriginTargetBudget / 2) {
-      if (!hooksWithSkippedOrigins.has(hookPath)) {
-        hooksWithSkippedOrigins.add(hookPath)
-        addTreeRootHookTargets(hookPath, content)
-      }
-      return
-    }
-    hookOriginTargetBudget -= cost
     const invocations: LocalScriptInvocation[] = []
     const seenResolved = new Set<string>()
     for (const target of rawTargets) {
@@ -2583,25 +2579,13 @@ export async function scanFileTree(
         let skippedOrigins = hooksWithSkippedOrigins.has(file.path)
         if (hasTrackedOrigins) {
           for (const originRoot of origins) {
-            if (hookOriginTargetBudget <= 0) {
+            if (!hookOriginAllowed(file.path, content, originRoot)) {
               skippedOrigins = true
-              hooksWithSkippedOrigins.add(file.path)
-              break
-            }
-            if (!hookOriginFits(file.path, content, originRoot)) {
-              skippedOrigins = true
-              hooksWithSkippedOrigins.add(file.path)
               continue
             }
-            const targets = extractCommandTargets(content, file.path, true, originRoot)
-            const cost = targets.length * hookOriginCost(originRoot)
-            if (cost > hookOriginTargetBudget / 2) {
-              skippedOrigins = true
-              hooksWithSkippedOrigins.add(file.path)
-              continue
+            for (const target of extractCommandTargets(content, file.path, true, originRoot)) {
+              addResolvedTarget(target, originRoot)
             }
-            hookOriginTargetBudget -= cost
-            for (const target of targets) addResolvedTarget(target, originRoot)
           }
         }
         if (isGitHookFilePath(file.path) || !hasTrackedOrigins || skippedOrigins) {
