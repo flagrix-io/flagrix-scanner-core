@@ -2391,13 +2391,51 @@ export async function scanFileTree(
     skippedCount--
   }
 
+  // Test-folder files that something outside test folders runs on clone,
+  // install, commit or agent start: an install hook's script and its
+  // imports, a hook in a folder core.hooksPath names, and what hooks and
+  // executed configs run. What makes a test file safe to skip is that
+  // nothing runs it, so these are scanned like any other file. A hook- or
+  // config-named file in a test folder that nothing points at stays skipped.
+  const runTargets = new Set<string>()
+  const skippedAsTest = (path: string) => isPathTest(path) && !runTargets.has(path)
+  // Test files already analyzed as tests, with what that pass found, in
+  // case something turns out to run them.
+  const analyzedAsTest = new Map<
+    string,
+    { item: NormalizedTreeEntry; read: FileRead; findings: GitHubFinding[]; patterns: number }
+  >()
+  const reanalysis: Array<{ item: NormalizedTreeEntry; read: FileRead }> = []
+  const markRunTarget = (path: string) => {
+    if (!isPathTest(path) || runTargets.has(path)) return
+    runTargets.add(path)
+    const earlier = analyzedAsTest.get(path)
+    if (!earlier) return
+    // Read as a test before anything was found to run it: drop what that
+    // pass found and analyze the file again.
+    analyzedAsTest.delete(path)
+    const dropped = new Set(earlier.findings)
+    for (let index = findings.length - 1; index >= 0; index--) {
+      if (dropped.has(findings[index]!)) findings.splice(index, 1)
+    }
+    patternsMatched -= earlier.patterns
+    const contentIndex = fileContents.findIndex((file) => file.path === path)
+    if (contentIndex !== -1) fileContents.splice(contentIndex, 1)
+    reanalysis.push({ item: earlier.item, read: earlier.read })
+  }
+  // A target `sourceFile` runs: counted as run when the source isn't a
+  // skipped test itself.
+  const markTargetOf = (path: string, sourceFile: string | undefined) => {
+    if (sourceFile === undefined || !skippedAsTest(sourceFile)) markRunTarget(path)
+  }
+
   // Files that run on clone, install, commit or agent start, left unread
   // because they are over the size limit. Any of them leaves the scan
   // incomplete: a hook padded past the limit must not read as clean.
   const unreadExecuted = new Set<string>()
   const tooLargeToRead = (item: NormalizedTreeEntry, executed: boolean): boolean => {
     if (item.size === undefined || item.size <= MAX_FILE_SIZE_BYTES) return false
-    if (executed && !isPathTest(item.path)) unreadExecuted.add(item.path)
+    if (executed && !skippedAsTest(item.path)) unreadExecuted.add(item.path)
     return true
   }
 
@@ -2406,7 +2444,9 @@ export async function scanFileTree(
   const queueCommandTarget = (target: string, sourceFile?: string, executed = false) => {
     if (commandTargets.size >= MAX_COMMAND_TARGETS) return
     const item = findBlob(target, sourceFile)
-    if (!item || queued.has(item.path)) return
+    if (!item) return
+    if (executed) markTargetOf(item.path, sourceFile)
+    if (queued.has(item.path)) return
     if (tooLargeToRead(item, executed)) return
     unskip(item.path)
     queued.add(item.path)
@@ -2479,7 +2519,7 @@ export async function scanFileTree(
       }
       queueCommandTarget(target, hookPath, true)
     }
-    if (!isPathTest(hookPath) && invocations.length > 0) {
+    if (!skippedAsTest(hookPath) && invocations.length > 0) {
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
     }
   }
@@ -2549,7 +2589,7 @@ export async function scanFileTree(
       }
       queueCommandTarget(target, hookPath, true)
     }
-    if (!isPathTest(hookPath) && invocations.length > 0) {
+    if (!skippedAsTest(hookPath) && invocations.length > 0) {
       mergeLocalScriptEntry(gitHookEntries, hookPath, invocations)
     }
   }
@@ -2570,6 +2610,7 @@ export async function scanFileTree(
       conventionalHooksByDir.get(canonTargetDir) ??
       []
     for (const item of conventionalItems) {
+      markTargetOf(item.path, sourceFile)
       const isNewOrigin = recordHookOriginRoot(item.path, originRoot)
       if (isNewOrigin && originRoot !== undefined && readContentByPath.has(item.path)) {
         extractAndQueueHookTargetsForOrigin(item.path, originRoot)
@@ -2588,6 +2629,7 @@ export async function scanFileTree(
     for (const item of items) {
       const alreadyHook = hooksPathFiles.has(item.path)
       if (!alreadyHook && hooksPathFiles.size >= MAX_HOOKS_PATH_FILES) break
+      markTargetOf(item.path, sourceFile)
       const isNewOrigin = recordHookOriginRoot(item.path, originRoot)
       if (isNewOrigin && originRoot !== undefined && readContentByPath.has(item.path)) {
         extractAndQueueHookTargetsForOrigin(item.path, originRoot)
@@ -2605,12 +2647,16 @@ export async function scanFileTree(
       partition.oversizedHooksByDir.get(targetDir) ??
       partition.oversizedHooksByDir.get(canonTargetDir) ??
       []
-    for (const item of oversized) tooLargeToRead(item, true)
+    for (const item of oversized) {
+      markTargetOf(item.path, sourceFile)
+      tooLargeToRead(item, true)
+    }
   }
 
   const queueGitDirMetadata = (gitDir: string, repoRoot: string, sourceFile: string) => {
     for (const cfgLeaf of ["config", "config.worktree"]) {
       const cfgItem = findBlob(`${gitDir}/${cfgLeaf}`, sourceFile)
+      if (cfgItem) markTargetOf(cfgItem.path, sourceFile)
       if (!cfgItem || tooLargeToRead(cfgItem, true)) continue
       if (!dynamicGitConfigMeta.has(cfgItem.path)) {
         dynamicGitConfigMeta.set(cfgItem.path, { repoRoot, depth: 0 })
@@ -2739,7 +2785,7 @@ export async function scanFileTree(
     findings.push(...extraGitFindings)
     patternsMatched += extraGitFindings.length
 
-    if (isPathTest(configPath)) return
+    if (skippedAsTest(configPath)) return
 
     const targets = extractGitConfigCommandTargets(content, configPath, meta.repoRoot)
     const resolvedTargets: string[] = []
@@ -2829,7 +2875,9 @@ export async function scanFileTree(
    * queue order, so every counter, finding and skip reason lands exactly
    * where a sequential loop would put it.
    */
-  const analyzeFile = async (file: NormalizedTreeEntry, read: FileRead): Promise<void> => {
+  // `again`: a test file analyzed a second time, once something was found
+  // to run it. It was counted the first time.
+  const analyzeFile = async (file: NormalizedTreeEntry, read: FileRead, again = false): Promise<void> => {
     if (read.state === "rate-limited") {
       rateLimited = true
       skip(file.path, "rate-limited")
@@ -2857,7 +2905,7 @@ export async function scanFileTree(
 
     // Enforce the same 8 MB suspect-font byte cap on non-tarball snapshot
     // reads (local directories and archives) that GitHub tarball streaming uses.
-    if (isFontFile(file.path) && snapshot && !preSkipped) {
+    if (isFontFile(file.path) && snapshot && !preSkipped && !again) {
       if (scriptTextOffset(content) !== -1) {
         suspectFontBytes += content.length
         if (suspectFontBytes > MAX_SNAPSHOT_SUSPECT_FONT_BYTES) {
@@ -2867,8 +2915,10 @@ export async function scanFileTree(
       }
     }
 
-    filesScanned++
-    scannedFiles.push(file.path)
+    if (!again) {
+      filesScanned++
+      scannedFiles.push(file.path)
+    }
 
     if (isGitFilePath(file.path)) {
       const target = extractGitFileTarget(content, file.path)
@@ -3016,7 +3066,7 @@ export async function scanFileTree(
           addResolvedTarget(target, base)
         }
       }
-      if (!isPathTest(file.path)) {
+      if (!skippedAsTest(file.path)) {
         if (hook) {
           if (invocations.length > 0) {
             mergeLocalScriptEntry(gitHookEntries, file.path, invocations)
@@ -3033,7 +3083,7 @@ export async function scanFileTree(
       }
     }
 
-      if (fileMatchPath.endsWith(".npmrc") && !isPathTest(file.path)) {
+      if (fileMatchPath.endsWith(".npmrc") && !skippedAsTest(file.path)) {
         const npmrcPolicy = extractNpmrcAllowScripts(content, file.path)
         if (npmrcPolicy) allowScriptsPolicies.push(npmrcPolicy)
         const npmrcDir = file.path.includes("/")
@@ -3044,6 +3094,7 @@ export async function scanFileTree(
           const resolvedPath = item ? item.path : target
           npmExtensionFiles.add(resolvedPath)
           recordNpmExtensionWorkingDir(resolvedPath, npmrcDir)
+          if (item) markRunTarget(item.path)
           if (!item || queued.has(item.path)) continue
           if (tooLargeToRead(item, true)) continue
           unskip(item.path)
@@ -3053,7 +3104,7 @@ export async function scanFileTree(
         }
       }
 
-      if (matchesAtProjectRoot(fileMatchPath, NPM_EXTENSION_FILE, projectRoots) && !isPathTest(file.path)) {
+      if (matchesAtProjectRoot(fileMatchPath, NPM_EXTENSION_FILE, projectRoots) && !skippedAsTest(file.path)) {
         npmExtensionFiles.add(file.path)
         recordNpmExtensionWorkingDir(
           file.path,
@@ -3086,7 +3137,7 @@ export async function scanFileTree(
       // In test files, string literals are fixtures — the inputs that prove
       // detectors work — so mask those too. Real malware in a test file is
       // actual code (the `npm test` attack) and stays fully scannable.
-      if (isJsTs && isPathTest(file.path)) {
+      if (isJsTs && skippedAsTest(file.path)) {
         matchable = maskStringLiterals(matchable)
       }
 
@@ -3158,7 +3209,7 @@ export async function scanFileTree(
         // data-driven rules already skip test paths; this built-in did not.
         // Dependency checks above stay on — a fixture pinning a known
         // malicious package is still worth saying.
-        if (!isPathTest(manifestPath)) {
+        if (!skippedAsTest(manifestPath)) {
           if (isSymlinkAlias) {
             for (const target of extractCommandTargets(content, manifestPath, false)) {
               queueCommandTarget(target, manifestPath)
@@ -3182,6 +3233,11 @@ export async function scanFileTree(
                   canonicalBlob(sym.resolved)
                 return resolved ? resolved.path : target
               })
+            }
+          }
+          for (const hookEntry of parsedHooks) {
+            for (const target of hookEntry.targets) {
+              if (blobsByPath.has(target)) markRunTarget(target)
             }
           }
           installHooks.push(...parsedHooks)
@@ -3251,7 +3307,8 @@ export async function scanFileTree(
           yaraRules,
           file.path,
           configRuleScope(file.path, isGitHook(file.path), false, projectRoots),
-          yaraMatchPath
+          yaraMatchPath,
+          runTargets.has(file.path) ? false : undefined
         )
         findings.push(...configFindings)
         patternsMatched += configFindings.length
@@ -3311,7 +3368,14 @@ export async function scanFileTree(
         const scopedPath = relativePathUnderRoots(fileMatchPath, projectRoots)
         const ruleScopePath =
           isHtml || runsAsJs ? `${scopedPath}.js` : runsAsShellTarget ? `${scopedPath}.sh` : scopedPath
-        const yaraFindings = applyYaraRules(matchable, yaraRules, file.path, ruleScopePath, yaraMatchPath)
+        const yaraFindings = applyYaraRules(
+          matchable,
+          yaraRules,
+          file.path,
+          ruleScopePath,
+          yaraMatchPath,
+          runTargets.has(file.path) ? false : undefined
+        )
         findings.push(...yaraFindings)
         patternsMatched += yaraFindings.length
 
@@ -3319,7 +3383,7 @@ export async function scanFileTree(
           matchable,
           file.path,
           loadedRuleIds,
-          isPathTest(file.path)
+          skippedAsTest(file.path)
         )
         findings.push(...obfuscationFindings)
         patternsMatched += obfuscationFindings.length
@@ -3361,13 +3425,30 @@ export async function scanFileTree(
     }
 
     let cursor = 0
+    // Analyze one file, keeping what a test file's pass found in case
+    // something turns out to run it (see markRunTarget).
+    const analyzeAndNote = async (item: NormalizedTreeEntry, read: FileRead, again = false) => {
+      const asTest = read.state === "read" && skippedAsTest(item.path)
+      const findingsBefore = findings.length
+      const patternsBefore = patternsMatched
+      await analyzeFile(item, read, again)
+      if (asTest && skippedAsTest(item.path)) {
+        analyzedAsTest.set(item.path, {
+          item,
+          read,
+          findings: findings.slice(findingsBefore),
+          patterns: patternsMatched - patternsBefore,
+        })
+      }
+    }
     const drainQueue = async () => {
-      while (cursor < filesToScan.length) {
+      while (cursor < filesToScan.length || reanalysis.length > 0) {
+        for (const { item, read } of reanalysis.splice(0)) await analyzeAndNote(item, read, true)
         const generation = filesToScan.slice(cursor)
         cursor = filesToScan.length
         const reads = await mapPool(generation, concurrency, readEntry)
         for (let index = 0; index < generation.length; index++) {
-          await analyzeFile(generation[index]!, reads[index]!)
+          await analyzeAndNote(generation[index]!, reads[index]!)
         }
       }
     }
@@ -3430,6 +3511,7 @@ export async function scanFileTree(
                 seenInv.add(key)
                 resolvedInvocations.push({ target: resolvedPath, workingDir: manifest.dir })
               }
+              if (item) markRunTarget(item.path)
               if (
                 item &&
                 !queued.has(item.path) &&
@@ -3449,7 +3531,7 @@ export async function scanFileTree(
         if (resolvedInvocations.length === 0) continue
         mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolvedInvocations)
       }
-      if (queuedScriptTargets) await drainQueue()
+      if (queuedScriptTargets || reanalysis.length > 0) await drainQueue()
     }
 
     // Install hooks, git hooks, local `.git/config` commands, npm 12 extensions,
@@ -3548,6 +3630,14 @@ export async function scanFileTree(
           projectRoots,
           scriptParseCache
         ).paths) {
+          // Reached from an install hook, hook or executed config: a test
+          // file read as a test until now is analyzed again.
+          const queuedBefore = reanalysis.length
+          markRunTarget(path)
+          if (reanalysis.length > queuedBefore) {
+            scriptParseCache.delete(path)
+            queuedMore = true
+          }
           if (scannedContent.has(path) || queued.has(path)) continue
           if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
           const item = blobsByPath.get(path)
@@ -3647,14 +3737,14 @@ export async function scanFileTree(
     }
 
     // Non-English comment detection (source files only, not tests)
-    const sourceFiles = fileContents.filter((f) => !isPathTest(f.path))
+    const sourceFiles = fileContents.filter((f) => !skippedAsTest(f.path))
     const languageFindings = await detectNonEnglishComments(sourceFiles)
     findings.push(...languageFindings)
     patternsMatched += languageFindings.length
 
     // Comprehensive security checks
     for (const file of fileContents) {
-      const fileIsTest = isPathTest(file.path)
+      const fileIsTest = skippedAsTest(file.path)
       const secretFindings = detectHardcodedSecrets(file.content, file.path, loadedRuleIds, fileIsTest)
       findings.push(...secretFindings)
       patternsMatched += secretFindings.length

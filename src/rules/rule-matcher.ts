@@ -519,10 +519,12 @@ export function applyYaraRules(
   rules: YaraRule[],
   filePath: string,
   scopePath = filePath,
-  matchFilePath?: string
+  matchFilePath?: string,
+  // False for a file in a test folder that something runs on install,
+  // commit or agent start: it's read like any other.
+  isTest = isTestFile(scopePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
-  const isTest = isTestFile(scopePath)
   const rawBaseName = filePath.split("/").pop() ?? filePath
   const canonicalMatchBaseName =
     matchFilePath !== undefined

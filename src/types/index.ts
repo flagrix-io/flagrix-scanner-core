@@ -201,7 +201,9 @@ export interface FileTreeScanSummary {
   /**
    * Whether every file the scan selected was actually read, and every file
    * that runs on clone, install, commit or agent start (hooks, Git configs,
-   * executed configs, install-hook targets) was under the size limit.
+   * executed configs, install-hook targets and the files they import or
+   * require) was under the size limit, test folders included when something
+   * outside them runs the file.
    */
   complete: boolean
   /** Why coverage fell short, when `complete` is false. */
