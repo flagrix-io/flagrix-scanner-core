@@ -2588,7 +2588,11 @@ export async function scanFileTree(
   // Hooks with repos left out by the budget. They also get the targets a
   // plain scan finds, resolved from the tree root.
   const hooksWithSkippedOrigins = new Set<string>()
+  const pendingTreeRootHooks = new Map<string, string>()
   const addTreeRootHookTargets = (hookPath: string, content: string) => {
+    pendingTreeRootHooks.set(hookPath, content)
+  }
+  const resolveTreeRootHookTargets = (hookPath: string, content: string) => {
     const invocations: LocalScriptInvocation[] = []
     const seen = new Set<string>()
     for (const target of resolveScriptTargets(content, hookPath, "")) {
@@ -3132,7 +3136,6 @@ export async function scanFileTree(
         queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path))
       }
       if (hook) {
-        await prepareScriptTargets(content, file.path, isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : "")
         const origins = hooksPathRoots.get(file.path)
         const hasTrackedOrigins =
           shouldTrackHookOriginTargets && origins !== undefined && origins.size > 0
@@ -3152,6 +3155,7 @@ export async function scanFileTree(
         }
         if (isGitHookFilePath(file.path) || !hasTrackedOrigins || skippedOrigins) {
           const defaultBase = isGitHookFilePath(file.path) ? gitConfigRepoRoot(file.path) : ""
+          await prepareScriptTargets(content, file.path, defaultBase)
           for (const target of resolveScriptTargets(content, file.path, defaultBase)) {
             addResolvedTarget(target, defaultBase)
           }
@@ -3529,7 +3533,13 @@ export async function scanFileTree(
       }
     }
     const drainQueue = async () => {
-      while (cursor < filesToScan.length || reanalysis.length > 0 || pendingHookOrigins.size > 0) {
+      while (cursor < filesToScan.length || reanalysis.length > 0 || pendingHookOrigins.size > 0 || pendingTreeRootHooks.size > 0) {
+        const rootHooks = [...pendingTreeRootHooks]
+        pendingTreeRootHooks.clear()
+        for (const [hookPath, content] of rootHooks) {
+          await prepareScriptTargets(content, hookPath, "")
+          resolveTreeRootHookTargets(hookPath, content)
+        }
         const origins = [...pendingHookOrigins.values()]
         pendingHookOrigins.clear()
         for (const { hookPath, originRoot } of origins) {
@@ -3633,7 +3643,7 @@ export async function scanFileTree(
         if (resolvedInvocations.length === 0) continue
         mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolvedInvocations)
       }
-      if (cursor < filesToScan.length || queuedScriptTargets || reanalysis.length > 0 || pendingHookOrigins.size > 0) await drainQueue()
+      if (cursor < filesToScan.length || queuedScriptTargets || reanalysis.length > 0 || pendingHookOrigins.size > 0 || pendingTreeRootHooks.size > 0) await drainQueue()
     }
 
     // Install hooks, git hooks, local `.git/config` commands, npm 12 extensions,

@@ -461,6 +461,30 @@ describe("files in test folders that something runs", () => {
     expect(result.scanSummary.unreadExecutedFiles).toContain("b/tests/task/entry.cjs")
   })
 
+  it("does not prepare unrelated root metadata for a custom hook", async () => {
+    const result = await scan({
+      "a/.git/config": "[core]\n hooksPath = ../hooks\n",
+      "hooks/pre-commit": "node tests/task",
+      "a/tests/task/index.js": "// OK",
+      "tests/task/package.json": 2 * MB,
+    })
+    expect(result.scanSummary.complete).toBe(true)
+    expect(result.scanSummary.unreadExecutedFiles ?? []).not.toContain("tests/task/package.json")
+  })
+  it("prepares root metadata when a late hook origin requires the fallback", async () => {
+    const far = Array.from({ length: 1500 }, () => "f").join("/")
+    const result = await scan({
+      "hooks/pre-commit": Array.from({ length: 300 }, (_, i) => `./p${i}/run.sh`).join("\n") + "\nnode tests/task",
+      "a/.git/config": "[core]\n hooksPath = ../hooks\n",
+      "a/tests/task/index.js": "// OK",
+      [`${far}/b/.git`]: "gitdir: ../gd\n",
+      [`${far}/gd/config`]: "[include]\n path = inc\n",
+      [`${far}/gd/inc`]: `[core]\n hooksPath = ${"../".repeat(1501)}hooks\n`,
+      "tests/task/package.json": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("tests/task/package.json")
+  })
+
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
     ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
     ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],
