@@ -422,7 +422,16 @@ const CMD_WORD_START = String.raw`(?<![\w.\-])`
 // alternation so V8 keeps prefix scanning: also allows JSON-escaped `\n`, `\r`,
 // and `\t` right before a command inside raw JSON configs.
 const CMD_OR_JSON_START = String.raw`(?<![a-mo-qsu-zA-Z0-9_.\-])(?<!(?<!\\)[nrt])`
-// Horizontal whitespace (includes NBSP and form feed, excludes CR/LF).
+// Word boundary before `node`/`nodejs`: reject `.` and word chars, but allow
+// `-` so hyphenated Node runners (`babel-node`, `vite-node`, `sucrase-node`,
+// `swc-node`, `esbuild-node`) still match. Same-line gaps keep `./check-node`
+// at the end of a line from swallowing the next line.
+const NODE_WORD_START = String.raw`(?<![\w.])`
+// Equivalent to `(?:(?<![\w.])|(?<=\\[nrt]))`, written without a top-level
+// alternation so V8 keeps prefix scanning.
+const NODE_OR_JSON_START = String.raw`(?<![a-mo-qsu-zA-Z0-9_.])(?<!(?<!\\)[nrt])`
+// Same-line whitespace (excludes CR/LF; includes spaces, tabs, NBSP, form feed,
+// and treats Unicode U+2028 and U+2029 as same-line gaps).
 const HORIZ_WS = String.raw`[^\S\r\n]`
 // Same-line whitespace gap: at least one horizontal whitespace character,
 // accepting POSIX shell `\<newline>` continuations (and JSON-escaped `\\\n`
@@ -452,6 +461,7 @@ const PROSE_CONFIG_FILE = /\.(?:md|mdc|txt|rst)$|(?:^|\/)\.?[a-z0-9_-]*rules$/i
 
 interface InvocationRegexParts {
   cmdStart: string
+  nodeStart: string
   gap: string
   flagValue: string
   targetPrefix: string
@@ -460,7 +470,7 @@ interface InvocationRegexParts {
 
 function buildRuntimeInvocation(parts: InvocationRegexParts): RegExp {
   return new RegExp(
-    String.raw`${parts.cmdStart}(?:nodejs|node|bun|deno${parts.gap}run|tsx|ts-node)((?:${parts.gap}-{1,2}[\w-]+(?:=${parts.flagValue})?)*)${parts.gap}${parts.targetPrefix}(${parts.targetPath})`,
+    String.raw`(?:${parts.nodeStart}(?:nodejs|node)|${parts.cmdStart}(?:bun|deno${parts.gap}run|tsx|ts-node))((?:${parts.gap}-{1,2}[\w-]+(?:=${parts.flagValue})?)*)${parts.gap}${parts.targetPrefix}(${parts.targetPath})`,
     "g"
   )
 }
@@ -474,6 +484,7 @@ function buildScriptInterpreterInvocation(parts: InvocationRegexParts): RegExp {
 
 const TEXT_INVOCATION_PARTS: InvocationRegexParts = {
   cmdStart: CMD_WORD_START,
+  nodeStart: NODE_WORD_START,
   gap: SAME_LINE_GAP,
   flagValue: FLAG_VALUE_CHARS,
   targetPrefix: TARGET_PREFIX,
@@ -481,6 +492,7 @@ const TEXT_INVOCATION_PARTS: InvocationRegexParts = {
 }
 const JSON_INVOCATION_PARTS: InvocationRegexParts = {
   cmdStart: CMD_OR_JSON_START,
+  nodeStart: NODE_OR_JSON_START,
   gap: JSON_SAME_LINE_GAP,
   flagValue: JSON_FLAG_VALUE_CHARS,
   targetPrefix: JSON_TARGET_PREFIX,
