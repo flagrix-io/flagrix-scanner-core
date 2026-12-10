@@ -24,6 +24,20 @@ import type {
 } from "../types/index.js"
 import { DEFAULT_DISCLAIMER } from "../types/index.js"
 import { collectEvidence } from "../utils/evidence.js"
+import {
+  allMatches,
+  BROWSER_DATA_READ,
+  CREDENTIAL_FILE_READ,
+  FORM_DATA_SENT,
+  FORM_FIELD_READ,
+  FUNCTION_FROM_REQUEST,
+  MINER_START,
+  MONGODB_CREDENTIALS,
+  POSTGRES_CREDENTIALS,
+  SENSITIVE_DELETE_CALL,
+  SYSTEM_FILE_READ,
+  type ContentPattern,
+} from "../utils/linear-pattern.js"
 import { maskRegexLiterals, maskStringLiterals } from "../utils/mask.js"
 import {
   delimitedBlocks,
@@ -6083,24 +6097,20 @@ function detectHardcodedSecrets(
     { pattern: /ghp_[a-zA-Z0-9]{36}/g, type: "GitHub Personal Access Token", severity: "critical" as const, ruleId: "HARDCODED_GITHUB_TOKEN" },
     { pattern: /gho_[a-zA-Z0-9]{36}/g, type: "GitHub OAuth Token", severity: "critical" as const, ruleId: "HARDCODED_GITHUB_TOKEN" },
     { pattern: /sk_live_[a-zA-Z0-9]{24,}/g, type: "Stripe Live Key", severity: "critical" as const, ruleId: "HARDCODED_STRIPE_KEY" },
-    // `user:password@` after the scheme: a run with no `@` or space that ends
-    // at `@` and has a `:` neither first nor last. Written as two unbounded
-    // runs split at any `:`, a run of `a:` with no `@` was tried at every
-    // split from every start: 10 KB of `postgres://a:` took 6.9 s, 80,000
-    // characters after `mongodb://` 27 s. These split at the first `:` after
-    // one character, which finds the same matches, and cap each side at 256
-    // characters, far past a real user name or password. `mongo` followed by
-    // anything covers `mongodb://`, `mongodb+srv://` and `mongo:` as before.
-    { pattern: /mongo[^@\s][^@\s:]{0,256}:[^@\s]{1,256}@/gi, type: "MongoDB Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
-    { pattern: /postgres:\/\/[^@\s][^@\s:]{0,256}:[^@\s]{1,256}@/gi, type: "PostgreSQL Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
+    // `user:password@` after the scheme. As regexes, a run of `a:` with no
+    // `@` was split at every `:` from every start: 10 KB of `postgres://a:`
+    // took 6.9 s, 80,000 characters after `mongodb://` 27 s. These find the
+    // same matches in linear time (see linear-pattern.ts).
+    { pattern: MONGODB_CREDENTIALS, type: "MongoDB Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
+    { pattern: POSTGRES_CREDENTIALS, type: "PostgreSQL Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   const foundSecrets: Array<{ type: string; match: string; severity: "critical" | "high" | "medium" }> = []
-  const matchedRegexes: RegExp[] = []
-  const placeholderRegexes: RegExp[] = []
+  const matchedRegexes: ContentPattern[] = []
+  const placeholderRegexes: ContentPattern[] = []
 
   for (const { pattern, type, severity } of secretPatterns) {
-    const matches = content.match(pattern)
+    const matches = allMatches(content, pattern)
     if (matches && matches.length > 0) {
       const genericSecret = ["API Key", "Secret Key", "Auth Token", "Private Key"].includes(type)
       const actionableMatches = type === "AWS Access Key"
@@ -6245,9 +6255,9 @@ function detectCryptoMining(
     // Word-bounded: `xmr` as a substring appears inside ordinary identifiers
     // and encoded blobs.
     /\bmonero\b|\bxmr\b|\bcryptonight\b/gi,
-    // At most 100 word characters between: an unbounded run was scanned
-    // from every `miner` in it.
-    /(?:miner|mining)\w{0,100}\.(?:start|run|init)/gi,
+    // As a regex, the run of word characters was scanned from every `miner`
+    // in it.
+    MINER_START,
     /\.(?:setNumThreads|setThrottle|getHashesPerSecond)/gi,
   ]
 
@@ -6255,7 +6265,7 @@ function detectCryptoMining(
   const matches: string[] = []
 
   for (const pattern of miningPatterns) {
-    const found = content.match(pattern)
+    const found = allMatches(content, pattern)
     if (found) {
       miningIndicators.push(...found)
       matches.push(...found)
@@ -6322,11 +6332,11 @@ function detectDataExfiltration(
   const exfiltrationPatterns = [
     { pattern: /navigator\.clipboard\.read(?:Text)?\s*\(/gi, type: "Clipboard Access", severity: "high" as const, ruleId: "EXFIL_CLIPBOARD" },
     { pattern: /document\.cookie/gi, type: "Cookie Access", severity: "high" as const, ruleId: "EXFIL_COOKIE" },
-    { pattern: /new\s+FormData\s*\([^)]{0,256}\)[\s\S]{0,100}(?:fetch|axios|XMLHttpRequest)/gi, type: "Form Data Transmission", severity: "medium" as const, ruleId: null },
+    { pattern: FORM_DATA_SENT, type: "Form Data Transmission", severity: "medium" as const, ruleId: null },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   const detectedPatterns: string[] = []
-  const matchedRegexes: RegExp[] = []
+  const matchedRegexes: ContentPattern[] = []
   let highestSeverity: "critical" | "high" | "medium" = "medium"
 
   for (const { pattern, type, severity } of exfiltrationPatterns) {
@@ -6343,10 +6353,10 @@ function detectDataExfiltration(
   // flagged every login example — socket.io's passport examples among them.
   // What makes it exfiltration is the value reaching a sink that can leave
   // the origin, so that is what this requires.
-  // At most 100 identifier characters after the keyword: an unbounded
-  // `[\w-]*` was scanned to the end of the run from every keyword in it.
-  const formFieldRead = /(?:input|email|password|passwd|credential)[\w-]{0,100}\.value\b/gi
-  for (const match of content.matchAll(formFieldRead)) {
+  // As a regex, `[\w-]*` was scanned to the end of the run from every
+  // keyword in it.
+  const formFieldRead = FORM_FIELD_READ
+  for (const match of formFieldRead.matchAll(content)) {
     const start = (match.index ?? 0) + match[0].length
     if (hasCrossOriginSink(content.slice(start, start + 200))) {
       detectedPatterns.push(/pass|credential/i.test(match[0]) ? "Credential Field Transmission" : "Form Data Access")
@@ -6431,12 +6441,12 @@ function detectBackdoors(
     // module wrapper every bundler and module loader writes — as a critical
     // backdoor, because `require` begins with `req`. esbuild's own build
     // script tripped it.
-    { pattern: /new\s+Function\s*\([^)]{0,256}\b(?:request|req)\s*(?:\.|\[)/gi, type: "Dynamic Function from Request", severity: "critical" as const, ruleId: null },
+    { pattern: FUNCTION_FROM_REQUEST, type: "Dynamic Function from Request", severity: "critical" as const, ruleId: null },
     { pattern: /(?:password|auth)\s*(?:===?|==)\s*['"][^'"]{0,20}['"]\s*\)/gi, type: "Hardcoded Auth Bypass", severity: "critical" as const, ruleId: "BACKDOOR_HARDCODED_AUTH" },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   for (const { pattern, type, severity } of backdoorPatterns) {
-    const matches = content.match(pattern)
+    const matches = allMatches(content, pattern)
     if (matches) {
       findings.push({
         severity,
@@ -6531,9 +6541,11 @@ function detectSuspiciousFileAccess(
   if (isTest) return findings
 
   const fileAccessPatterns = [
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:\.ssh|\.aws|\.gnupg|\.docker|id_rsa|credentials)/gi, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:etc\/passwd|etc\/shadow|\.bash_history|\.zsh_history)/gi, type: "System File Access", severity: "critical" as const, ruleId: "FILE_ACCESS_SYSTEM" },
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:Chrome|Firefox|Safari|Edge)[\w\s/\\]{0,256}(?:Cookies|Login|History)/gi, type: "Browser Data Access", severity: "critical" as const, ruleId: "FILE_ACCESS_BROWSER_DATA" },
+    // The text of the call up to its first `)`. As regexes, that run was
+    // scanned from every `fs.read(` in it.
+    { pattern: CREDENTIAL_FILE_READ, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
+    { pattern: SYSTEM_FILE_READ, type: "System File Access", severity: "critical" as const, ruleId: "FILE_ACCESS_SYSTEM" },
+    { pattern: BROWSER_DATA_READ, type: "Browser Data Access", severity: "critical" as const, ruleId: "FILE_ACCESS_BROWSER_DATA" },
     // The destination is the first argument, and it has to be rooted in a
     // system directory. Matching `/bin` anywhere before the next `)` read the
     // *contents* being written — a `#!/usr/bin/env node` or `#!/bin/sh`
@@ -6542,7 +6554,7 @@ function detectSuspiciousFileAccess(
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   for (const { pattern, type, severity } of fileAccessPatterns) {
-    const matches = content.match(pattern)
+    const matches = allMatches(content, pattern)
     if (matches) {
       findings.push({
         severity,
@@ -6566,8 +6578,14 @@ function detectSuspiciousFileAccess(
   // containing a wildcard, down to a build script clearing its own output
   // directory (`rm -rf "$main_dir"/fp*`). The target now has to start at the
   // filesystem root, the home directory, or a bare glob in the current one.
-  const destructiveDeletion =
-    /(?:rm\s+-rf\s+["']?(?:(?:\/|~|\$\{?HOME\}?)(?!\/?(?:tmp|var\/tmp)\b)|\*)|(?:fs\.)?(?:unlink|unlinkSync|rmSync)\s*\([^\n)]*(?:\.ssh|\.aws|\.gnupg|\.docker|\/etc|\/usr|\/home|Users[\\/]))/gi
+  //
+  // The `unlink(` half is a linear check: as one regex, the call's text up
+  // to the end of the line or the first `)` was scanned from every
+  // `unlink(` in it, 2.2 s for 100,000 characters of them.
+  const recursiveDelete = /rm\s+-rf\s+["']?(?:(?:\/|~|\$\{?HOME\}?)(?!\/?(?:tmp|var\/tmp)\b)|\*)/i
+  const destructiveDeletion = {
+    test: (text: string) => recursiveDelete.test(text) || SENSITIVE_DELETE_CALL.test(text),
+  }
   if (destructiveDeletion.test(content)) {
     findings.push({
       severity: "medium",
