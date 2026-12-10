@@ -26,11 +26,16 @@ import { DEFAULT_DISCLAIMER } from "../types/index.js"
 import { collectEvidence } from "../utils/evidence.js"
 import { maskRegexLiterals, maskStringLiterals } from "../utils/mask.js"
 import {
+  delimitedBlocks,
   isLineTerminator,
   isRegexWhitespace,
+  matchFollowedBy,
+  matchFollowedWithin,
   quoteForDisplay,
   restAfterWhitespace,
   sliceWhole,
+  splitOnOr,
+  stripDelimiters,
   trimTrailing,
 } from "../utils/text.js"
 import { matchOsvFeed, npmDependencies, pythonDependencies, resolveNpmAlias, type DeclaredDependency } from "../github/osv-feed.js"
@@ -1379,7 +1384,9 @@ export function extractGitConfigCommandTargets(
         }
       }
       for (const m of command.matchAll(
-        /(?:^|[\s"'=]|-o)(?:ProxyCommand|LocalCommand)[ \t]*(?:=[ \t]*|[ \t]+)(?:"([^"]+)"|'([^']+)'|([^\s&|;<>()"']+))/gi
+        // `[ \t]*=[ \t]*` or `[ \t]+`, not `[ \t]*(?:=[ \t]*|[ \t]+)`, which
+        // split a run of spaces every way before failing.
+        /(?:^|[\s"'=]|-o)(?:ProxyCommand|LocalCommand)(?:[ \t]*=[ \t]*|[ \t]+)(?:"([^"]+)"|'([^']+)'|([^\s&|;<>()"']+))/gi
       )) {
         const proxyCmd = (m[1] ?? m[2] ?? m[3] ?? "").trim()
         const proxyFirst = proxyCmd.match(/^(?:"([^"]+)"|'([^']+)'|([^\s&|;<>()]+))/)
@@ -1924,23 +1931,35 @@ export function hasFontScriptText(body: Uint8Array): boolean {
   return scriptTextOffset(latin1(body)) !== -1
 }
 
+const SCRIPT_OPEN = /<script\b/gi
+const SCRIPT_CLOSE = /<\/script\s*>/gi
+
 /**
  * Preserve inline script text and all newline/character offsets while masking
  * HTML markup and prose. This lets JS detectors inspect templates without
  * turning visible page copy or attributes into executable-code findings.
  */
-function maskExceptInlineScripts(content: string): string {
+export function maskExceptInlineScripts(content: string): string {
   const masked: string[] = [...content].map((char) =>
     char === "\n" || char === "\r" ? char : " "
   )
-  const script = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi
-  for (const match of content.matchAll(script)) {
-    const body = match[1] ?? ""
-    const bodyOffset = (match.index ?? 0) + match[0].indexOf(body)
-    for (let index = 0; index < body.length; index++) {
-      masked[bodyOffset + index] = body[index]!
-    }
+  // What `/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi` matches. The regex
+  // scans to the end from every `<script` when no `>` or closing tag
+  // follows, quadratic in a run of them. Without one, no later `<script`
+  // matches either.
+  SCRIPT_OPEN.lastIndex = 0
+  let open: RegExpExecArray | null
+  while ((open = SCRIPT_OPEN.exec(content)) !== null) {
+    const bodyStart = content.indexOf(">", open.index + open[0].length) + 1
+    if (bodyStart === 0) break
+    SCRIPT_CLOSE.lastIndex = bodyStart
+    const close = SCRIPT_CLOSE.exec(content)
+    if (!close) break
+    for (let index = bodyStart; index < close.index; index++) masked[index] = content[index]!
+    SCRIPT_OPEN.lastIndex = close.index + close[0].length
   }
+  SCRIPT_OPEN.lastIndex = 0
+  SCRIPT_CLOSE.lastIndex = 0
   return masked.join("")
 }
 
@@ -3801,7 +3820,7 @@ function isAffectedPackageVersion(
   const npmAlias = specifier.match(/^npm:.+@([^@]+)$/)
   if (npmAlias) specifier = npmAlias[1]!
 
-  return specifier.split(/\s*\|\|\s*/).some((part) => {
+  return splitOnOr(specifier).some((part) => {
     const normalized = part.trim().replace(/^[=v~^\s]+/, "")
     return affected.includes(normalized)
   })
@@ -3834,7 +3853,7 @@ const NETWORK_IN_INSTALL_SCRIPT = /\b(?:curl|wget)\b|https?:\/\/|\bfetch\s*\(/
  * critical finding.
  */
 const INERT_INLINE_SCRIPT =
-  /^(?:node|nodejs|bun|deno)\s+(?:-e|--eval)\s+(['"])\s*process\.exit\(\s*\d*\s*\)\s*;?\s*\1$/
+  /^(?:node|nodejs|bun|deno)\s+(?:-e|--eval)\s+(['"])\s*process\.exit\(\s*(?:\d+\s*)?\)\s*(?:;\s*)?\1$/
 
 /**
  * Husky v8's documented CI-skip prepare idiom:
@@ -3954,8 +3973,134 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
   return hooks
 }
 
-const LOCAL_IMPORT =
-  /(?:\bimport\s+(?:[\w*{}\s,$]+\s+from\s+)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g
+const IMPORT_OR_REQUIRE = /\b(?:import|require)/g
+const IMPORT_CLAUSE_CHAR = /[\w*{}\s,$]/
+
+/**
+ * The local paths `content.matchAll(LOCAL_IMPORT)` captures, with
+ *
+ *   LOCAL_IMPORT = /(?:\bimport\s+(?:[\w*{}\s,$]+\s+from\s+)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g
+ *
+ * in linear time. The import clause, its spaces and `from` all match the
+ * clause class, so the regex split a run of them every way it could: 4 KB of
+ * spaces after `import` took 33 s. Here the clause is the whole run of clause
+ * characters after `import`, which is what the regex needs anyway because a
+ * quote must follow it, and its shape is checked once. Runs, the next quote
+ * and the next non-space are each found once and reused for every `import`
+ * or `require` that shares them.
+ */
+export function localImportPaths(content: string): string[] {
+  const paths: string[] = []
+  const isSpace = (i: number) => isRegexWhitespace(content[i])
+  const isQuote = (i: number) => content[i] === "'" || content[i] === '"'
+
+  // The end of the run of clause characters that `from` is in.
+  let runFrom = -1
+  let runEnd = -1
+  const clauseRunEnd = (from: number): number => {
+    if (from < runFrom || from > runEnd) {
+      runFrom = from
+      runEnd = from
+      while (runEnd < content.length && IMPORT_CLAUSE_CHAR.test(content[runEnd]!)) runEnd++
+    }
+    return runEnd
+  }
+  let spaceFrom = -1
+  let nonSpace = -1
+  const nextNonSpace = (from: number): number => {
+    if (from < spaceFrom || from > nonSpace) {
+      spaceFrom = from
+      nonSpace = from
+      while (nonSpace < content.length && isSpace(nonSpace)) nonSpace++
+    }
+    return nonSpace
+  }
+  // -1 once no quote is left after quoteFrom.
+  let quoteFrom = Infinity
+  let quoteAt = -1
+  const nextQuote = (from: number): number => {
+    if (from < quoteFrom || (quoteAt !== -1 && from > quoteAt)) {
+      quoteFrom = from
+      quoteAt = from
+      while (quoteAt < content.length && !isQuote(quoteAt)) quoteAt++
+      if (quoteAt === content.length) quoteAt = -1
+    }
+    return quoteAt
+  }
+  // The trailing spaces of a clause run, kept per run.
+  let spacesRunEnd = -1
+  let spacesStart = -1
+
+  // `['"](\.{1,2}\/[^'"]+)['"]` at a quote: the end of the match, or -1.
+  // The path starts after the quote.
+  let pathStart = -1
+  const specifier = (quote: number): number => {
+    if (!isQuote(quote)) return -1
+    pathStart = quote + 1
+    const slash = content.startsWith("./", quote + 1)
+      ? quote + 2
+      : content.startsWith("../", quote + 1)
+        ? quote + 3
+        : -1
+    if (slash === -1) return -1
+    // `[^'"]+`: at least one character before the closing quote.
+    const close = nextQuote(slash + 1)
+    return close === -1 || close === slash + 1 ? -1 : close + 1
+  }
+  // `\s+(?:[\w*{}\s,$]+\s+from\s+)?` from `start`, then a quote.
+  const importClause = (start: number): number => {
+    if (!isSpace(start)) return -1
+    const end = clauseRunEnd(start)
+    if (!isQuote(end)) return -1
+    if (nextNonSpace(start) < end) {
+      // `\s [clause]+ \s from \s+`: the run's last word is `from`, after a
+      // space, with at least one clause character between it and `import`.
+      if (spacesRunEnd !== end) {
+        spacesRunEnd = end
+        spacesStart = end
+        while (spacesStart > start && isSpace(spacesStart - 1)) spacesStart--
+      }
+      const fromAt = spacesStart - 4
+      if (
+        spacesStart === end ||
+        fromAt - 1 < start + 2 ||
+        content.slice(fromAt, spacesStart) !== "from" ||
+        !isSpace(fromAt - 1)
+      ) {
+        return -1
+      }
+    }
+    return specifier(end)
+  }
+  // `\s*\(\s*` from `start`, then the specifier.
+  const callArgument = (start: number): number => {
+    const paren = nextNonSpace(start)
+    if (content[paren] !== "(") return -1
+    return specifier(nextNonSpace(paren + 1))
+  }
+
+  IMPORT_OR_REQUIRE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = IMPORT_OR_REQUIRE.exec(content)) !== null) {
+    const at = match.index
+    const after = at + match[0].length
+    let end = -1
+    if (match[0] === "import") {
+      end = importClause(after)
+      if (end === -1) end = callArgument(after)
+    } else {
+      end = callArgument(after)
+    }
+    if (end === -1) {
+      IMPORT_OR_REQUIRE.lastIndex = at + 1
+      continue
+    }
+    paths.push(content.slice(pathStart, end - 1))
+    IMPORT_OR_REQUIRE.lastIndex = end
+  }
+  IMPORT_OR_REQUIRE.lastIndex = 0
+  return paths
+}
 const LOCAL_SHELL_INCLUDE =
   /(?:^|[\n;&|])[ \t]*(?:source|\.)[ \t]+["']?(\.{1,2}\/[^\s"'`&|;<>()]+)["']?/g
 const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/index.js", "/index.mjs", "/index.ts"]
@@ -4153,7 +4298,7 @@ function parseScriptRefs(
 ): ParsedScriptRefs {
   const cached = cache?.get(path)
   if (cached) return cached
-  const imports = [...new Set([...content.matchAll(LOCAL_IMPORT)].map((m) => m[1]!))]
+  const imports = [...new Set(localImportPaths(content))]
   const isShell = /\.sh$/i.test(path) || !path.includes(".") || content.startsWith("#!")
   let shellIncludes: string[] = []
   let rawCommands: string[] = []
@@ -5350,6 +5495,42 @@ const BUILTIN_OBFUSCATION_RULE_IDS = {
   longLine: "OBF_LONG_LINE"
 } as const
 
+const LINE_BREAK = /[\n\r\u2028\u2029]/g
+const CLOSE_THEN_CALL = /\)\s*\(/g
+
+/**
+ * Whether a line has `$(…)(`, the test `/\$\(.+\)\s*\(/` makes, in linear
+ * time. That regex tries every `$(` and scans the rest of the line from each,
+ * so a line of `$(` repeated took 7.5 s at 100,000 characters.
+ *
+ * `.+` can't cross a line break, so the `)` must sit at least three
+ * characters after a `$(` with no break between them; the space before the
+ * next `(` may hold one. The first `$(` before each break gives the most
+ * room, and the first `)\s*(` after it is the nearest candidate.
+ */
+export function hasDollarCall(line: string): boolean {
+  let from = 0
+  // The next `)\s*(` at or after a position, found once and reused while
+  // the search moves forward.
+  let call = -1
+  for (;;) {
+    const open = line.indexOf("$(", from)
+    if (open === -1) return false
+    LINE_BREAK.lastIndex = open
+    const lineBreak = LINE_BREAK.exec(line)?.index ?? line.length
+    if (call < open + 3) {
+      CLOSE_THEN_CALL.lastIndex = open + 3
+      const found = CLOSE_THEN_CALL.exec(line)
+      if (!found) return false
+      call = found.index
+    }
+    if (call < lineBreak) return true
+    from = lineBreak + 1
+  }
+}
+
+const DOLLAR_CALL = { test: hasDollarCall }
+
 function detectObfuscation(
   content: string,
   filePath: string,
@@ -5420,12 +5601,12 @@ function detectObfuscation(
   }
 
   // Suspiciously long lines (hidden code attack)
-  const hiddenCodePatterns = [
+  const hiddenCodePatterns: Array<{ test(line: string): boolean }> = [
     /eval\s*\(/i,
     /exec\s*\(/i,
     /fetch\s*\(/i,
     /XMLHttpRequest/i,
-    /\$\(.+\)\s*\(/,
+    DOLLAR_CALL,
     /window\.location\s*=/i,
     /document\.write\s*\(/i,
     /\.innerHTML\s*=/i,
@@ -5574,12 +5755,15 @@ function commentProse(comment: string): string | null {
   return prose.replace(/\s+/g, " ").trim()
 }
 
-const COMMENT_PATTERNS: Record<string, RegExp[]> = {
-  javascript: [/\/\/(.*)$/gm, /\/\*[\s\S]*?\*\//g],
-  typescript: [/\/\/(.*)$/gm, /\/\*[\s\S]*?\*\//g],
-  python: [/#(.*)$/gm, /"""[\s\S]*?"""/g, /'''[\s\S]*?'''/g],
+// Line comments as regexes, block comments as their delimiters: a lazy
+// `/\/\*[\s\S]*?\*\//g` scans to the end from every `/*` when no `*/`
+// follows, quadratic in a run of them. `delimitedBlocks` finds the same.
+const COMMENT_PATTERNS: Record<string, Array<RegExp | readonly [string, string]>> = {
+  javascript: [/\/\/(.*)$/gm, ["/*", "*/"]],
+  typescript: [/\/\/(.*)$/gm, ["/*", "*/"]],
+  python: [/#(.*)$/gm, ['"""', '"""'], ["'''", "'''"]],
   shell: [/#(.*)$/gm],
-  powershell: [/#(.*)$/gm, /<#[\s\S]*?#>/g],
+  powershell: [/#(.*)$/gm, ["<#", "#>"]],
 }
 
 /**
@@ -5651,24 +5835,26 @@ function extractComments(content: string, fileExtension: string): string[] {
   } else {
     if (!language || !COMMENT_PATTERNS[language]) return comments
     for (const pattern of COMMENT_PATTERNS[language]!) {
-      const matches = content.match(pattern)
-      if (matches) comments.push(...matches)
+      if (pattern instanceof RegExp) {
+        const matches = content.match(pattern)
+        if (matches) comments.push(...matches)
+      } else {
+        comments.push(...delimitedBlocks(content, pattern[0], pattern[1]))
+      }
     }
   }
 
   return comments
-    .map((comment) =>
-      comment
-        .replace(/^\/\/\s*/, "")
-        .replace(/^\/\*\s*|\s*\*\/$/g, "")
-        .replace(/^#\s*/, "")
-        .replace(/^<#\s*|\s*#>$/g, "")
-        .replace(/^"""\s*|\s*"""$/g, "")
-        .replace(/^'''\s*|\s*'''$/g, "")
-        .replace(/^REM\s+/i, "")
-        .replace(/^::\s*/, "")
-        .trim()
-    )
+    .map((comment) => {
+      // stripDelimiters(c, "/*", "*/") is c.replace(/^\/\*\s*|\s*\*\/$/g, "")
+      // without retrying the closing part from every space of a long run.
+      let text = comment.replace(/^\/\/\s*/, "")
+      text = stripDelimiters(text, "/*", "*/").replace(/^#\s*/, "")
+      text = stripDelimiters(text, "<#", "#>")
+      text = stripDelimiters(text, '"""', '"""')
+      text = stripDelimiters(text, "'''", "'''")
+      return text.replace(/^REM\s+/i, "").replace(/^::\s*/, "").trim()
+    })
     .filter((comment) => comment.length > 0)
 }
 
@@ -5857,8 +6043,16 @@ function detectHardcodedSecrets(
     { pattern: /ghp_[a-zA-Z0-9]{36}/g, type: "GitHub Personal Access Token", severity: "critical" as const, ruleId: "HARDCODED_GITHUB_TOKEN" },
     { pattern: /gho_[a-zA-Z0-9]{36}/g, type: "GitHub OAuth Token", severity: "critical" as const, ruleId: "HARDCODED_GITHUB_TOKEN" },
     { pattern: /sk_live_[a-zA-Z0-9]{24,}/g, type: "Stripe Live Key", severity: "critical" as const, ruleId: "HARDCODED_STRIPE_KEY" },
-    { pattern: /(?:mongodb|mongo)[+:\/\/]{0,6}[^@\s]+:[^@\s]+@/gi, type: "MongoDB Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
-    { pattern: /postgres:\/\/[^@\s]+:[^@\s]+@/gi, type: "PostgreSQL Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
+    // `user:password@` after the scheme: a run with no `@` or space that ends
+    // at `@` and has a `:` neither first nor last. Written as two unbounded
+    // runs split at any `:`, a run of `a:` with no `@` was tried at every
+    // split from every start: 10 KB of `postgres://a:` took 6.9 s, 80,000
+    // characters after `mongodb://` 27 s. These split at the first `:` after
+    // one character, which finds the same matches, and cap each side at 256
+    // characters, far past a real user name or password. `mongo` followed by
+    // anything covers `mongodb://`, `mongodb+srv://` and `mongo:` as before.
+    { pattern: /mongo[^@\s][^@\s:]{0,256}:[^@\s]{1,256}@/gi, type: "MongoDB Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
+    { pattern: /postgres:\/\/[^@\s][^@\s:]{0,256}:[^@\s]{1,256}@/gi, type: "PostgreSQL Connection String", severity: "medium" as const, ruleId: "HARDCODED_DB_CONNECTION" },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   const foundSecrets: Array<{ type: string; match: string; severity: "critical" | "high" | "medium" }> = []
@@ -6011,7 +6205,9 @@ function detectCryptoMining(
     // Word-bounded: `xmr` as a substring appears inside ordinary identifiers
     // and encoded blobs.
     /\bmonero\b|\bxmr\b|\bcryptonight\b/gi,
-    /(?:miner|mining)[\w]*\.(?:start|run|init)/gi,
+    // At most 100 word characters between: an unbounded run was scanned
+    // from every `miner` in it.
+    /(?:miner|mining)\w{0,100}\.(?:start|run|init)/gi,
     /\.(?:setNumThreads|setThrottle|getHashesPerSecond)/gi,
   ]
 
@@ -6086,7 +6282,7 @@ function detectDataExfiltration(
   const exfiltrationPatterns = [
     { pattern: /navigator\.clipboard\.read(?:Text)?\s*\(/gi, type: "Clipboard Access", severity: "high" as const, ruleId: "EXFIL_CLIPBOARD" },
     { pattern: /document\.cookie/gi, type: "Cookie Access", severity: "high" as const, ruleId: "EXFIL_COOKIE" },
-    { pattern: /new\s+FormData\s*\([^)]*\)[\s\S]{0,100}(?:fetch|axios|XMLHttpRequest)/gi, type: "Form Data Transmission", severity: "medium" as const, ruleId: null },
+    { pattern: /new\s+FormData\s*\([^)]{0,256}\)[\s\S]{0,100}(?:fetch|axios|XMLHttpRequest)/gi, type: "Form Data Transmission", severity: "medium" as const, ruleId: null },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
   const detectedPatterns: string[] = []
@@ -6107,7 +6303,9 @@ function detectDataExfiltration(
   // flagged every login example — socket.io's passport examples among them.
   // What makes it exfiltration is the value reaching a sink that can leave
   // the origin, so that is what this requires.
-  const formFieldRead = /(?:input|email|password|passwd|credential)[\w-]*\.value\b/gi
+  // At most 100 identifier characters after the keyword: an unbounded
+  // `[\w-]*` was scanned to the end of the run from every keyword in it.
+  const formFieldRead = /(?:input|email|password|passwd|credential)[\w-]{0,100}\.value\b/gi
   for (const match of content.matchAll(formFieldRead)) {
     const start = (match.index ?? 0) + match[0].length
     if (hasCrossOriginSink(content.slice(start, start + 200))) {
@@ -6120,8 +6318,11 @@ function detectDataExfiltration(
   // Reading a saved theme, locale, or UI preference is not exfiltration.
   // Require a sensitive-looking storage key and a network sink in the same
   // local region before reporting browser-storage transmission.
+  // The key is checked with a lookahead: written as `[^'"]*(?:token|…)[^'"]*`,
+  // an unclosed key full of `token` was split at every `token` and scanned to
+  // its end from each, 2.1 s at 80,000 characters.
   const sensitiveStorageRead =
-    /(?:localStorage|sessionStorage)\.getItem\s*\(\s*['"][^'"]*(?:token|secret|password|credential|session|auth|wallet|seed|private)[^'"]*['"]\s*\)/gi
+    /(?:localStorage|sessionStorage)\.getItem\s*\(\s*['"](?=[^'"]*?(?:token|secret|password|credential|session|auth|wallet|seed|private))[^'"]*['"]\s*\)/gi
   //
   // The sink has to be able to reach another host. A token read from storage
   // and sent as `authorization` to `fetch('/self')` is how a single-page app
@@ -6190,7 +6391,7 @@ function detectBackdoors(
     // module wrapper every bundler and module loader writes — as a critical
     // backdoor, because `require` begins with `req`. esbuild's own build
     // script tripped it.
-    { pattern: /new\s+Function\s*\([^)]*\b(?:request|req)\s*(?:\.|\[)/gi, type: "Dynamic Function from Request", severity: "critical" as const, ruleId: null },
+    { pattern: /new\s+Function\s*\([^)]{0,256}\b(?:request|req)\s*(?:\.|\[)/gi, type: "Dynamic Function from Request", severity: "critical" as const, ruleId: null },
     { pattern: /(?:password|auth)\s*(?:===?|==)\s*['"][^'"]{0,20}['"]\s*\)/gi, type: "Hardcoded Auth Bypass", severity: "critical" as const, ruleId: "BACKDOOR_HARDCODED_AUTH" },
   ].filter(({ ruleId }) => !ruleId || !coveredRuleIds.has(ruleId))
 
@@ -6245,13 +6446,14 @@ function detectSupplyChainRisks(content: string, filePath: string): GitHubFindin
 
     for (const [scriptName, scriptContent] of Object.entries(scripts)) {
       if (typeof scriptContent === "string") {
-        if (/(?:curl|wget|fetch)[\s\S]*\.(?:exe|sh|py|bin|dmg|pkg|msi|dll)/i.test(scriptContent)) {
+        // `A[\s\S]*B` tests, decided from the first `A` (see matchFollowedBy).
+        if (matchFollowedBy(scriptContent, /(?:curl|wget|fetch)/gi, /\.(?:exe|sh|py|bin|dmg|pkg|msi|dll)/i)) {
           suspiciousScripts.push(`${scriptName}: Downloads executable files`)
         }
-        if (/(?:cd|pushd)[\s\S]*node_modules/i.test(scriptContent)) {
+        if (matchFollowedBy(scriptContent, /(?:cd|pushd)/gi, /node_modules/i)) {
           suspiciousScripts.push(`${scriptName}: Modifies node_modules`)
         }
-        if (/(?:>|>>|tee)[\s\S]*(?:package\.json|index\.js|\.\.\/)/i.test(scriptContent)) {
+        if (matchFollowedBy(scriptContent, /(?:>|>>|tee)/gi, /(?:package\.json|index\.js|\.\.\/)/i)) {
           suspiciousScripts.push(`${scriptName}: Self-modifying script`)
         }
         if (/(?:preinstall|postinstall|install)/.test(scriptName) && /(?:curl|wget|fetch|http|https)/i.test(scriptContent)) {
@@ -6289,9 +6491,9 @@ function detectSuspiciousFileAccess(
   if (isTest) return findings
 
   const fileAccessPatterns = [
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]*(?:\.ssh|\.aws|\.gnupg|\.docker|id_rsa|credentials)/gi, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]*(?:etc\/passwd|etc\/shadow|\.bash_history|\.zsh_history)/gi, type: "System File Access", severity: "critical" as const, ruleId: "FILE_ACCESS_SYSTEM" },
-    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]*(?:Chrome|Firefox|Safari|Edge)[\w\s/\\]*(?:Cookies|Login|History)/gi, type: "Browser Data Access", severity: "critical" as const, ruleId: "FILE_ACCESS_BROWSER_DATA" },
+    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:\.ssh|\.aws|\.gnupg|\.docker|id_rsa|credentials)/gi, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
+    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:etc\/passwd|etc\/shadow|\.bash_history|\.zsh_history)/gi, type: "System File Access", severity: "critical" as const, ruleId: "FILE_ACCESS_SYSTEM" },
+    { pattern: /(?:fs\.read|readFileSync|readFile)\s*\([^)]{0,256}(?:Chrome|Firefox|Safari|Edge)[\w\s/\\]{0,256}(?:Cookies|Login|History)/gi, type: "Browser Data Access", severity: "critical" as const, ruleId: "FILE_ACCESS_BROWSER_DATA" },
     // The destination is the first argument, and it has to be rooted in a
     // system directory. Matching `/bin` anywhere before the next `)` read the
     // *contents* being written — a `#!/usr/bin/env node` or `#!/bin/sh`
@@ -6412,12 +6614,19 @@ function detectSocialEngineering(content: string, filePath: string): GitHubFindi
   // Mac, iOS and Windows-installer READMEs, rust's miri and apollo-client's
   // root README once nested READMEs were read. The words a lure leans on
   // are the ones about time running out.
+  // Each `A[\s\w]*B` test is `matchFollowedWithin(content, A, /[^\s\w]/g, B)`:
+  // the regex scanned the whole run of words from every `A` in it.
+  const words = (first: RegExp, then: RegExp) => ({
+    test: (text: string) => matchFollowedWithin(text, first, /[^\s\w]/g, then),
+  })
   const socialEngineeringPatterns = [
     { pattern: /\b(?:urgent(?:ly)?|immediately|act now|limited time)\b/gi, type: "Urgency Language", severity: "medium" as const },
-    { pattern: /(?:disable|turn off|bypass)[\s\w]*(?:antivirus|firewall|security|protection)/gi, type: "Security Bypass Instructions", severity: "high" as const },
-    { pattern: /(?:admin|root|sudo)[\s\w]*(?:rights|privileges|access|permission)/gi, type: "Privilege Escalation Language", severity: "medium" as const },
-    { pattern: /(?:100%|totally|completely|absolutely)[\s\w]*(?:safe|secure|trusted|legit)/gi, type: "Over-assurance Language", severity: "low" as const },
-    { pattern: /(?:millions?|thousands?)[\s\w]*(?:downloads?|users?|stars?)/gi, type: "Fake Popularity Claims", severity: "low" as const },
+    { pattern: words(/(?:disable|turn off|bypass)/gi, /(?:antivirus|firewall|security|protection)/gi), type: "Security Bypass Instructions", severity: "high" as const },
+    { pattern: words(/(?:admin|root|sudo)/gi, /(?:rights|privileges|access|permission)/gi), type: "Privilege Escalation Language", severity: "medium" as const },
+    { pattern: words(/(?:100%|totally|completely|absolutely)/gi, /(?:safe|secure|trusted|legit)/gi), type: "Over-assurance Language", severity: "low" as const },
+    // `millions?` as `million`: the regex gives the `s` back to the gap when
+    // `stars` follows it directly.
+    { pattern: words(/(?:million|thousand)/gi, /(?:downloads?|users?|stars?)/gi), type: "Fake Popularity Claims", severity: "low" as const },
   ]
 
   const detectedPatterns: string[] = []

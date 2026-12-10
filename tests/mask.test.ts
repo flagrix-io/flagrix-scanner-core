@@ -54,6 +54,24 @@ describe("maskRegexLiterals", () => {
     const line = `const half = 1 / 2`
     expect(maskRegexLiterals(line)).toBe(line)
   })
+
+  it("masks after a masked literal, and past a `/` whose class never closes", () => {
+    // As on 0.13.0: the mask fill counts as an operator before a `/`, and a
+    // `/` whose `[` runs to the end of the line is left as division.
+    expect(maskRegexLiterals(`a = /x/ /y/`)).toBe(`a = ~~~ ~~~`)
+    expect(maskRegexLiterals(`a = /x/, /y/`)).toBe(`a = ~~~, ~~~`)
+    expect(maskRegexLiterals(`/[/ x = /a/`)).toBe(`/[~~~~~~~~/`)
+    expect(maskRegexLiterals(`return /a\\/b/g`)).toBe(`return ~~~~~~~`)
+  })
+
+  it("reads a long line of slashes in linear time", () => {
+    // Each `/` trimmed the whole line read so far, and each `/` in a line of
+    // `/[` scanned to the end for its closing `/`: seconds on 0.13.0.
+    const start = Date.now()
+    expect(maskRegexLiterals("/[".repeat(40_000))).toHaveLength(80_000)
+    expect(maskRegexLiterals("/*a".repeat(100_000))).toHaveLength(300_000)
+    expect(Date.now() - start).toBeLessThan(1000)
+  }, 60_000)
 })
 
 describe("maskStringLiterals (test-file fixtures)", () => {
