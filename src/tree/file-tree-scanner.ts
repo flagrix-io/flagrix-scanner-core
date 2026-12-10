@@ -422,32 +422,84 @@ const CMD_WORD_START = String.raw`(?<![\w.\-])`
 // alternation so V8 keeps prefix scanning: also allows JSON-escaped `\n`, `\r`,
 // and `\t` right before a command inside raw JSON configs.
 const CMD_OR_JSON_START = String.raw`(?<![a-mo-qsu-zA-Z0-9_.\-])(?<!(?<!\\)[nrt])`
-// Same-line whitespace gap: at least one space or tab, accepting POSIX shell
-// `\<newline>` continuations (and JSON-escaped `\\\n`), never a bare newline.
-const SAME_LINE_GAP = String.raw`(?:(?:\\\r?\n|\\\\(?:\\r)?\\n)*[ \t]+(?:(?:\\\r?\n|\\\\(?:\\r)?\\n)[ \t]*)*)`
-// Flag value or path token: stops before whitespace, delimiters, shell
-// continuations (`\<newline>`), and JSON-escaped `\n`/`\r`/`\t`/`\"`/`\'`.
-const FLAG_VALUE_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))*`
-const TARGET_PATH_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`&|;<>()\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))+`
+// Horizontal whitespace (includes NBSP and form feed, excludes CR/LF).
+const HORIZ_WS = String.raw`[^\S\r\n]`
+// Same-line whitespace gap: at least one horizontal whitespace character,
+// accepting POSIX shell `\<newline>` continuations (and JSON-escaped `\\\n`
+// in raw JSON), never a bare newline. Continuations start with `\` and
+// whitespace never matches `\`, so the pieces do not overlap.
+const SAME_LINE_GAP = String.raw`(?:(?:\\\r?\n)*${HORIZ_WS}+(?:\\\r?\n${HORIZ_WS}*)*)`
+const JSON_SAME_LINE_CONT = String.raw`(?:\\\r?\n|\\\\(?:\\r)?\\n)`
+const JSON_SAME_LINE_GAP = String.raw`(?:(?:${JSON_SAME_LINE_CONT})*${HORIZ_WS}+(?:${JSON_SAME_LINE_CONT}${HORIZ_WS}*)*)`
+// Flag value or path token:
+// - Non-JSON text: backslashes are path characters (Windows paths like
+//   `.\tools\x.js` and `scripts\new.js`); stop only at whitespace, delimiters,
+//   or a shell continuation (`\<newline>`).
+// - Raw JSON text: also stop at JSON escapes (`\n`, `\r`, `\t`, `\"`, `\'`) and
+//   JSON-encoded continuations (`\\\n`), while allowing doubled `\\` separators.
+const FLAG_VALUE_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`\\]|\\(?!\r?\n))*`
+const TARGET_PATH_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`&|;<>()\\]|\\(?!\r?\n))+`
+const JSON_FLAG_VALUE_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))*`
+const JSON_TARGET_PATH_CHARS = String.raw`(?:[^\s"'` + "`" + String.raw`&|;<>()\\]|\\\\(?!(?:\\r)?\\n)|\\(?![nrt"'\\\r\n]))+`
+const TARGET_PREFIX = String.raw`(?:\\(?!\r?\n))?["']?`
+const JSON_TARGET_PREFIX = String.raw`(?:\\?["']|\\(?![nrt"'\\\r\n]))?`
+// Raw JSON config files (package.json, .mcp.json, devcontainer,
+// .claude/settings*.json, .vscode/*.json, and .jsonc variants).
+const JSON_CONFIG_FILE = /\.jsonc?$/i
 // Prose configs (Markdown/text/reST docs and coding-agent instruction/rule
 // files) where soft line wraps belong to the same sentence or paragraph.
 const PROSE_CONFIG_FILE = /\.(?:md|mdc|txt|rst)$|(?:^|\/)\.?[a-z0-9_-]*rules$/i
 
-const RUNTIME_INVOCATION = new RegExp(
-  String.raw`${CMD_OR_JSON_START}(?:nodejs|node|bun|deno${SAME_LINE_GAP}run|tsx|ts-node)((?:${SAME_LINE_GAP}-{1,2}[\w-]+(?:=${FLAG_VALUE_CHARS})?)*)${SAME_LINE_GAP}(?:\\?["'])?(${TARGET_PATH_CHARS})`,
-  "g"
-)
-const SCRIPT_INTERPRETER_INVOCATION = new RegExp(
-  String.raw`${CMD_OR_JSON_START}(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:${SAME_LINE_GAP}-{1,2}[\w-]+(?:=${FLAG_VALUE_CHARS})?)*)${SAME_LINE_GAP}(?:\\?["'])?(${TARGET_PATH_CHARS})`,
-  "g"
-)
+interface InvocationRegexParts {
+  cmdStart: string
+  gap: string
+  flagValue: string
+  targetPrefix: string
+  targetPath: string
+}
+
+function buildRuntimeInvocation(parts: InvocationRegexParts): RegExp {
+  return new RegExp(
+    String.raw`${parts.cmdStart}(?:nodejs|node|bun|deno${parts.gap}run|tsx|ts-node)((?:${parts.gap}-{1,2}[\w-]+(?:=${parts.flagValue})?)*)${parts.gap}${parts.targetPrefix}(${parts.targetPath})`,
+    "g"
+  )
+}
+
+function buildScriptInterpreterInvocation(parts: InvocationRegexParts): RegExp {
+  return new RegExp(
+    String.raw`${parts.cmdStart}(?:(?:ba|z|da)?sh|python3?|ruby|perl)((?:${parts.gap}-{1,2}[\w-]+(?:=${parts.flagValue})?)*)${parts.gap}${parts.targetPrefix}(${parts.targetPath})`,
+    "g"
+  )
+}
+
+const TEXT_INVOCATION_PARTS: InvocationRegexParts = {
+  cmdStart: CMD_WORD_START,
+  gap: SAME_LINE_GAP,
+  flagValue: FLAG_VALUE_CHARS,
+  targetPrefix: TARGET_PREFIX,
+  targetPath: TARGET_PATH_CHARS,
+}
+const JSON_INVOCATION_PARTS: InvocationRegexParts = {
+  cmdStart: CMD_OR_JSON_START,
+  gap: JSON_SAME_LINE_GAP,
+  flagValue: JSON_FLAG_VALUE_CHARS,
+  targetPrefix: JSON_TARGET_PREFIX,
+  targetPath: JSON_TARGET_PATH_CHARS,
+}
+
+const RUNTIME_INVOCATION = buildRuntimeInvocation(TEXT_INVOCATION_PARTS)
+const SCRIPT_INTERPRETER_INVOCATION = buildScriptInterpreterInvocation(TEXT_INVOCATION_PARTS)
+const JSON_RUNTIME_INVOCATION = buildRuntimeInvocation(JSON_INVOCATION_PARTS)
+const JSON_SCRIPT_INTERPRETER_INVOCATION = buildScriptInterpreterInvocation(JSON_INVOCATION_PARTS)
 // `node -e <code>` / `-p` / `sh -c` / `python -c` take inline code, not a file.
 const INLINE_CODE_FLAG =
+  /(?:^|\s)(?:-[cepm]|--eval|--print|--command)(?:\s|=|\\\r?\n|$)/
+const JSON_INLINE_CODE_FLAG =
   /(?:^|\s|\\\\(?:\\r)?\\n)(?:-[cepm]|--eval|--print|--command)(?:\s|=|\\\r?\n|\\\\(?:\\r)?\\n|$)/
 const RUNTIME_ARGS_FORM =
   /"command"\s*:\s*"(node|nodejs|bun|deno|tsx|ts-node|(?:ba|z|da)?sh|python3?|ruby|perl)"\s*,\s*"args"\s*:\s*\[([^\]]{1,500})\]/g
 const DIRECT_LOCAL_SCRIPT_CMD = new RegExp(
-  String.raw`"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)${TARGET_PATH_CHARS})"`,
+  String.raw`"(?:command|apiKeyHelper)"\s*:\s*"((?:\.\.?\/|\.(?:claude|cursor|gemini|windsurf|vscode|githooks|husky)\/)${JSON_TARGET_PATH_CHARS})"`,
   "g"
 )
 const SHELL_RELATIVE_SCRIPT =
@@ -505,6 +557,11 @@ function defaultConfigBaseDir(configPath: string, caseInsensitive = false): stri
   return configPath.includes("/") ? configPath.slice(0, configPath.lastIndexOf("/")) : ""
 }
 
+function isJsonConfig(configPath: string, isShellLike: boolean): boolean {
+  if (isShellLike) return false
+  return JSON_CONFIG_FILE.test(configPath)
+}
+
 function isProseConfig(configPath: string, isShellLike: boolean): boolean {
   if (isShellLike) return false
   return README_CONFIG.test(configPath) || PROSE_CONFIG_FILE.test(configPath)
@@ -544,13 +601,18 @@ function joinProseWrappedLines(text: string): string {
   return sliceStart === 0 ? text : out + text.slice(sliceStart)
 }
 
-function extractInvocationTargets(text: string, rawTargets: string[]): void {
-  for (const match of text.matchAll(RUNTIME_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+function extractInvocationTargets(text: string, rawTargets: string[], isRawJson: boolean): void {
+  const runtimePattern = isRawJson ? JSON_RUNTIME_INVOCATION : RUNTIME_INVOCATION
+  const interpreterPattern = isRawJson
+    ? JSON_SCRIPT_INTERPRETER_INVOCATION
+    : SCRIPT_INTERPRETER_INVOCATION
+  const inlineFlagPattern = isRawJson ? JSON_INLINE_CODE_FLAG : INLINE_CODE_FLAG
+  for (const match of text.matchAll(runtimePattern)) {
+    if (inlineFlagPattern.test(match[1]!)) continue
     rawTargets.push(match[2]!)
   }
-  for (const match of text.matchAll(SCRIPT_INTERPRETER_INVOCATION)) {
-    if (INLINE_CODE_FLAG.test(match[1]!)) continue
+  for (const match of text.matchAll(interpreterPattern)) {
+    if (inlineFlagPattern.test(match[1]!)) continue
     rawTargets.push(match[2]!)
   }
 }
@@ -558,17 +620,19 @@ function extractInvocationTargets(text: string, rawTargets: string[]): void {
 function extractRawCommandTargets(
   content: string,
   configPath: string,
-  fromRoot: boolean
+  fromRoot: boolean,
+  rawJson?: boolean
 ): string[] {
   const isShellLike =
     fromRoot ||
     isGitConfigFilePath(configPath) ||
     ENVRC_FILE.test(configPath) ||
     /\.sh$/i.test(configPath)
+  const isRawJson = rawJson ?? isJsonConfig(configPath, isShellLike)
   const cleaned = isShellLike ? stripShellCommentLines(content) : content
   const text = cleaned.replace(PROJECT_DIR_VARIABLE, ".")
   const rawTargets: string[] = []
-  extractInvocationTargets(text, rawTargets)
+  extractInvocationTargets(text, rawTargets, isRawJson)
   for (const match of text.matchAll(RUNTIME_ARGS_FORM)) {
     const arg = firstScriptArg(match[2]!, match[1]!)
     if (arg) rawTargets.push(arg)
@@ -583,10 +647,36 @@ function extractRawCommandTargets(
   } else if (isProseConfig(configPath, false)) {
     const joined = joinProseWrappedLines(text)
     if (joined !== text) {
-      extractInvocationTargets(joined, rawTargets)
+      extractInvocationTargets(joined, rawTargets, false)
     }
   }
   return rawTargets
+}
+
+function extractCommandTargetsWithMode(
+  content: string,
+  configPath: string,
+  fromRoot: boolean,
+  explicitBase?: string,
+  rawJson?: boolean
+): string[] {
+  const gitRootDir = fromRoot ? configPath.match(GIT_ROOT_DIR_CONFIG) : null
+  const base =
+    explicitBase !== undefined
+      ? explicitBase
+      : fromRoot
+        ? (gitRootDir
+            ? (gitRootDir[1] ?? "")
+            : (isGitConfigFilePath(configPath) || isGitHookFilePath(configPath)
+                ? gitConfigRepoRoot(configPath)
+                : ""))
+        : defaultConfigBaseDir(configPath)
+  const targets = new Set<string>()
+  for (const raw of extractRawCommandTargets(content, configPath, fromRoot, rawJson)) {
+    const path = resolveRepoPath(base, raw)
+    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+  }
+  return [...targets]
 }
 
 /**
@@ -601,23 +691,7 @@ export function extractCommandTargets(
   fromRoot = isGitHookFilePath(configPath),
   explicitBase?: string
 ): string[] {
-  const gitRootDir = fromRoot ? configPath.match(GIT_ROOT_DIR_CONFIG) : null
-  const base =
-    explicitBase !== undefined
-      ? explicitBase
-      : fromRoot
-        ? (gitRootDir
-            ? (gitRootDir[1] ?? "")
-            : (isGitConfigFilePath(configPath) || isGitHookFilePath(configPath)
-                ? gitConfigRepoRoot(configPath)
-                : ""))
-        : defaultConfigBaseDir(configPath)
-  const targets = new Set<string>()
-  for (const raw of extractRawCommandTargets(content, configPath, fromRoot)) {
-    const path = resolveRepoPath(base, raw)
-    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
-  }
-  return [...targets]
+  return extractCommandTargetsWithMode(content, configPath, fromRoot, explicitBase)
 }
 
 /**
@@ -3695,7 +3769,12 @@ export function readInstallHooks(content: string, manifest: string): InstallHook
   for (const hook of INSTALL_HOOK_NAMES) {
     const command = scripts[hook]
     if (typeof command !== "string" || command.trim() === "") continue
-    hooks.push({ manifest, hook, command, targets: extractCommandTargets(command, manifest) })
+    hooks.push({
+      manifest,
+      hook,
+      command,
+      targets: extractCommandTargetsWithMode(command, manifest, false, undefined, false),
+    })
   }
   return hooks
 }
@@ -3874,7 +3953,7 @@ function parseScriptRefs(
   if (isShell) {
     const cleaned = stripShellCommentLines(content)
     shellIncludes = [...new Set([...cleaned.matchAll(LOCAL_SHELL_INCLUDE)].map((m) => m[1]!))]
-    rawCommands = [...new Set(extractRawCommandTargets(cleaned, path, false))]
+    rawCommands = [...new Set(extractRawCommandTargets(cleaned, path, false, false))]
   }
   const parsed: ParsedScriptRefs = { imports, isShell, shellIncludes, rawCommands }
   cache?.set(path, parsed)
