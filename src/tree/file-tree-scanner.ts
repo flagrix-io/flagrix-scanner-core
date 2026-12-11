@@ -2310,7 +2310,7 @@ export async function scanFileTree(
         const text = shellCommandText(segment)
         for (const match of text.matchAll(RUNTIME_INVOCATION)) {
           if (match.index !== 0 || INLINE_CODE_FLAG.test(match[1]!)) continue
-          const mode = /^(?:node|nodejs)\s/.test(match[0]) ? 1 : 2
+          const mode = match[0].startsWith("node") ? 1 : 2
           raw.set(match[2]!, (raw.get(match[2]!) ?? 0) | mode)
         }
       }
@@ -2816,6 +2816,9 @@ export async function scanFileTree(
   const loadedRuleIds: ReadonlySet<string> = new Set(yaraRules.map((r) => r.id))
 
   const fileContents: Array<{ path: string; content: string }> = []
+  // Keep imports visible to execution tracing even while a test file's
+  // strings are masked for detection. Only active execution roots use this.
+  const executionContent = new Map<string, string>()
   const scannedFiles: string[] = []
   let rateLimited = false
   let fetchFailures = 0
@@ -3143,7 +3146,7 @@ export async function scanFileTree(
         }
         queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path))
       }
-      if (hook) {
+      if (hook && !skippedAsTest(file.path)) {
         const origins = hooksPathRoots.get(file.path)
         const hasTrackedOrigins =
           shouldTrackHookOriginTargets && origins !== undefined && origins.size > 0
@@ -3168,7 +3171,7 @@ export async function scanFileTree(
             addResolvedTarget(target, defaultBase)
           }
         }
-      } else {
+      } else if (!hook) {
         const base = defaultConfigBaseDir(file.path, projectRoots.caseInsensitive)
         for (const target of extractCommandTargets(content, fileMatchPath, false, base)) {
           addResolvedTarget(target, base)
@@ -3245,6 +3248,7 @@ export async function scanFileTree(
       // In test files, string literals are fixtures — the inputs that prove
       // detectors work — so mask those too. Real malware in a test file is
       // actual code (the `npm test` attack) and stays fully scannable.
+      executionContent.set(file.path, matchable)
       if (isJsTs && skippedAsTest(file.path)) {
         matchable = maskStringLiterals(matchable)
       }
@@ -3659,7 +3663,7 @@ export async function scanFileTree(
     // local imports) can do. A target may have been analyzed before the config
     // naming it, so the closure is worked out here once everything queued so
     // far has been read.
-    const scannedContent = new Map(fileContents.map((file) => [file.path, file.content]))
+    const scannedContent = new Map(fileContents.map((file) => [file.path, executionContent.get(file.path) ?? file.content]))
     const scriptParseCache = new Map<string, ParsedScriptRefs>()
     const hasClosureRoots = () =>
       installHooks.length > 0 ||
@@ -3773,7 +3777,7 @@ export async function scanFileTree(
       }
       if (!queuedMore) break
       await drainQueue()
-      for (const file of fileContents) scannedContent.set(file.path, file.content)
+      for (const file of fileContents) scannedContent.set(file.path, executionContent.get(file.path) ?? file.content)
     }
     applyInstallHookCapabilities(
       findings,
@@ -4180,7 +4184,7 @@ function shellCommandText(segment: string): string {
 }
 
 const PACKAGE_SCRIPT_REF = new RegExp(
-  String.raw`^(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([A-Za-z0-9:._-]+)`,
+  String.raw`^(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([^\s"'\x60;&|<>()]+)(?=\s|[;&|<>]|$)`,
   "g"
 )
 

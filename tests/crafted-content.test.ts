@@ -501,6 +501,61 @@ describe("files in test folders that something runs", () => {
     expect(result.scanSummary.unreadExecutedFiles).toContain("a/tests/task.ts")
   })
 
+  it("ignores inactive fixture hooks until a hooksPath activates them", async () => {
+    const files: Record<string, string | number> = {
+      "test/fixtures/r/.husky/pre-commit": "node tests/task",
+      "test/fixtures/r/tests/task/package.json": 2 * MB,
+    }
+    expect((await scan(files)).scanSummary.complete).toBe(true)
+    files[".git/config"] = "[core]\n hooksPath = test/fixtures/r/.husky\n"
+    files["test/fixtures/r/.husky/pre-commit"] = "node test/fixtures/r/tests/task"
+    const active = await scan(files)
+    expect(active.scanSummary.unreadExecutedFiles).toContain("test/fixtures/r/tests/task/package.json")
+  })
+  it("does not execute an outside file from an inactive fixture hook", async () => {
+    const result = await scan({
+      "test/fixtures/r/.husky/pre-commit": "node ../../../outside.js",
+      "outside.js": 2 * MB,
+    })
+    expect(result.scanSummary.complete).toBe(true)
+  })
+  it("looks up the complete npm script name", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "npm run build/docs", "build/docs": "echo OK", build: "node tests/unused.js" } }),
+      "tests/unused.js": 2 * MB,
+    })
+    expect(result.scanSummary.complete).toBe(true)
+  })
+  it("follows a script name containing a slash", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "npm run build/docs", "build/docs": "node tests/setup.js", build: "echo OK" } }),
+      "tests/setup.js": 2 * MB,
+    })
+    expect(result.scanSummary.unreadExecutedFiles).toContain("tests/setup.js")
+  })
+  it("uses Node resolution across a shell continuation", async () => {
+    const result = await scan({
+      "package.json": pkg({ scripts: { postinstall: "node\\\n tests/task" } }),
+      "tests/task/index.js": "// OK", "tests/task.ts": 2 * MB,
+    })
+    expect(result.scanSummary.complete).toBe(true)
+  })
+  for (const outside of [true, false]) {
+    for (const oversized of [true, false]) {
+      it(`follows a six-file test import chain, outside=${outside}, oversized=${oversized}`, async () => {
+        const files: Record<string, string | number> = {
+          "package.json": pkg({ scripts: { postinstall: outside ? "node scripts/a.js" : "node test/h1.js" } }),
+        }
+        if (outside) files["scripts/a.js"] = 'require("../test/h1.js")'
+        for (let i = 1; i < 6; i++) files[`test/h${i}.js`] = `require("./h${i + 1}.js")`
+        files["test/h6.js"] = oversized ? 2 * MB : payload
+        const result = await scan(files)
+        if (oversized) expect(result.scanSummary.unreadExecutedFiles).toContain("test/h6.js")
+        else expect(credentialRead(result, "test/h6.js")).toBe(true)
+      })
+    }
+  }
+
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
     ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
     ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],
