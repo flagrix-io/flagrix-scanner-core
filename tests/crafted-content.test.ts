@@ -556,6 +556,28 @@ describe("files in test folders that something runs", () => {
     }
   }
 
+  for (const command of [
+    "npm run build\\\n -- ok", "npm run build/\\\ndocs", 'npm run build""', "npm run build''", 'npm run bu"ild"',
+  ]) {
+    for (const hook of [false, true]) {
+      for (const oversized of [false, true]) {
+        it(`reads logical package script words: ${JSON.stringify(command)}, hook=${hook}, oversized=${oversized}`, async () => {
+          const files: Record<string, string | number> = {
+            "package.json": pkg({ scripts: {
+              ...(!hook ? { postinstall: command } : {}),
+              build: "node test/setup.js", "build/docs": "node test/setup.js",
+            } }),
+            "test/setup.js": oversized ? 2 * MB : payload,
+          }
+          if (hook) files[".husky/pre-commit"] = command
+          const result = await scan(files)
+          if (oversized) expect(result.scanSummary.unreadExecutedFiles).toContain("test/setup.js")
+          else expect(credentialRead(result, "test/setup.js")).toBe(true)
+        })
+      }
+    }
+  }
+
   const scriptExecutionCases: Array<[string, Record<string, string>, string | undefined, boolean]> = [
     ["npm pre-script", { postinstall: "npm run build", build: "echo done", prebuild: "node test/setup.js" }, undefined, true],
     ["npm post-script", { postinstall: "npm run build", build: "echo done", postbuild: "node test/setup.js" }, undefined, true],

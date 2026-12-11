@@ -4184,18 +4184,52 @@ function shellCommandText(segment: string): string {
 }
 
 const PACKAGE_SCRIPT_REF = new RegExp(
-  String.raw`^(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})([^\s"'\x60;&|<>()]+)(?=\s|[;&|<>]|$)`,
-  "g"
+  String.raw`^(?:(npm|pnpm|yarn|bun)${SAME_LINE_GAP}(run(?:-script)?)${SAME_LINE_GAP}|(npm|pnpm|yarn)${SAME_LINE_GAP})`
 )
+
+/** Read one literal shell word; leave variable and command expansion unresolved. */
+function literalShellWord(text: string, start: number): string | undefined {
+  const parts: string[] = []
+  let quote = ""
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === "\\" && quote !== "'") {
+      const next = text[i + 1]
+      if (next === "\n") { i++; continue }
+      if (next === "\r" && text[i + 2] === "\n") { i += 2; continue }
+      if (next === undefined) return undefined
+      if (quote === '"' && !['$', '`', '"', "\\"].includes(next)) {
+        parts.push(ch)
+      } else {
+        parts.push(next)
+        i++
+      }
+      continue
+    }
+    if (quote) {
+      if (ch === quote) { quote = ""; continue }
+      if (quote === '"' && (ch === "$" || ch === "`")) return undefined
+      parts.push(ch)
+      continue
+    }
+    if (/\s/.test(ch) || ";&|<>()".includes(ch)) break
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === "$" || ch === "`") return undefined
+    parts.push(ch)
+  }
+  return quote ? undefined : parts.join("") || undefined
+}
 
 interface PackageScriptRef { name: string; npm: boolean }
 
 function parsePackageScriptRefs(content: string): PackageScriptRef[] {
   const refs = new Map<string, PackageScriptRef>()
   for (const segment of shellCommandSegments(content)) {
-    const match = new RegExp(PACKAGE_SCRIPT_REF.source).exec(shellCommandText(segment))
+    const command = shellCommandText(segment)
+    const match = PACKAGE_SCRIPT_REF.exec(command)
     if (!match) continue
-    const name = match[4]!
+    const name = literalShellWord(command, match[0].length)
+    if (!name) continue
     const explicit = !!match[2]
     const manager = match[1] ?? match[3]
     if (name.startsWith("-")) continue
