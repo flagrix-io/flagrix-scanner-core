@@ -11,6 +11,9 @@ repo — add IOCs there, add *detection logic* here.
   assumptions. Network and storage are injected by the caller (see `RepoScanOptions`).
 - Every detector must be **deterministic** and safe to run on hostile input. Bound
   your regexes (avoid catastrophic backtracking) and cap how much content you scan.
+  `npm run build && node scripts/regex-timing.mjs` times every regex in `src/` on
+  crafted inputs up to 1M characters and fails if one grows faster than linear.
+  Add `--rules path/to/signatures.json` to check a rule set too.
 - **Accuracy over noise.** A scanner that cries wolf loses trust. Prefer a precise
   rule that occasionally misses over a broad one that flags legitimate code. If a
   detector is prone to false positives, gate it behind a volume/confidence threshold

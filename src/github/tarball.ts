@@ -30,7 +30,7 @@
  * decompressed copy of the archive.
  */
 
-
+import { firstEnclosed } from "../utils/text.js"
 
 /**
  * Why the tarball read was not used. Each one falls back to the per-file path,
@@ -281,11 +281,13 @@ function readOctal(block: Uint8Array, start: number, length: number): number {
   return Number.isFinite(value) && value >= 0 ? value : 0
 }
 
-/** The `path=` record of a pax extended header: `<len> path=<value>\n`. */
+/**
+ * The `path=` record of a pax extended header: `<len> path=<value>\n`. What
+ * `text.match(/\d+ path=([^\n]*)\n/)?.[1]` finds, without retrying `\d+`
+ * from every digit of a long run, or scanning for `\n` from every record.
+ */
 function paxPath(body: Uint8Array): string | null {
-  const text = ASCII.decode(body)
-  const match = text.match(/\d+ path=([^\n]*)\n/)
-  return match ? match[1]! : null
+  return firstEnclosed(ASCII.decode(body), /(?<!\d)\d+ path=/g, "\n")
 }
 
 /**

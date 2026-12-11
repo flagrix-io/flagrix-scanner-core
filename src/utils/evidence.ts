@@ -1,6 +1,12 @@
 import type { FindingEvidence } from "../types/index.js"
 
 const MAX_EVIDENCE_LINES = 3
+
+/**
+ * A regex, or a check that stands in for one with a stateless `test`, such
+ * as a `LinearPattern`.
+ */
+export type LineTest = RegExp | { test(text: string): boolean }
 const MAX_LINE_LENGTH = 160
 
 /**
@@ -15,14 +21,14 @@ const MAX_LINE_LENGTH = 160
  */
 export function collectEvidence(
   content: string,
-  patterns: RegExp | RegExp[],
+  patterns: LineTest | LineTest[],
   max = MAX_EVIDENCE_LINES,
   range?: { start: number; end: number }
 ): FindingEvidence[] {
   const list = (Array.isArray(patterns) ? patterns : [patterns]).map(
     // Fresh non-global copies: per-line .test() with a shared /g regex would
     // carry lastIndex across calls and silently skip matches.
-    (p) => new RegExp(p.source, p.flags.replace(/g/g, ""))
+    (p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/g/g, "")) : p)
   )
 
   const evidence: FindingEvidence[] = []

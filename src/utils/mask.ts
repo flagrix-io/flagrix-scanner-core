@@ -37,7 +37,15 @@ export function maskRegexLiterals(content: string): string {
 }
 
 function maskLine(line: string): string {
-  let out = ""
+  // Chunks, joined once: reading the end of a growing string flattens it,
+  // and doing that at every `/` was quadratic in the length of the line.
+  const out: string[] = []
+  // The last regex literal masked, [maskStart, maskEnd) in `line`. The output
+  // is `line` with that and earlier literals replaced by MASK_FILL.
+  let maskStart = -1
+  let maskEnd = -1
+  // Literal searches that ran off the end of the line (see regexEnd).
+  let dead: Uint8Array | null = null
   let i = 0
 
   while (i < line.length) {
@@ -46,63 +54,79 @@ function maskLine(line: string): string {
     // String literals pass through verbatim — real payloads live in strings.
     if (ch === '"' || ch === "'" || ch === "`") {
       const end = stringEnd(line, i)
-      out += line.slice(i, end)
+      out.push(line.slice(i, end))
       i = end
       continue
     }
 
     if (ch === "/" && line[i + 1] === "/") {
-      out += line.slice(i) // line comment — keep (comment heuristics elsewhere)
+      out.push(line.slice(i)) // line comment — keep (comment heuristics elsewhere)
       break
     }
 
-    if (ch === "/" && regexCanStartAfter(out)) {
-      const end = regexEnd(line, i)
+    if (ch === "/" && regexCanStartAfter(line, i, maskStart, maskEnd)) {
+      dead ??= new Uint8Array(2 * (line.length + 1))
+      const end = regexEnd(line, i, dead)
       if (end !== -1) {
-        out += MASK_FILL.repeat(end - i)
+        out.push(MASK_FILL.repeat(end - i))
+        maskStart = i
+        maskEnd = end
         i = end
         continue
       }
     }
 
-    out += ch
+    out.push(ch)
     i++
   }
 
-  return out
+  return out.join("")
 }
 
-/** A `/` starts a regex literal only in expression position (not division). */
-function regexCanStartAfter(before: string): boolean {
-  const trimmed = before.trimEnd()
-  if (trimmed === "") return true
-  if (REGEX_ALLOWED_AFTER_CHAR.has(trimmed.slice(-1)!)) return true
-  const word = trailingWord(trimmed)
-  return word !== undefined && REGEX_ALLOWED_AFTER_WORD.has(word)
+const TRIMMED = /\s/
+
+/**
+ * A `/` at `at` starts a regex literal only in expression position (not
+ * division): what is before it in the output, spaces trimmed, is empty or
+ * ends in an operator or keyword. The output is `line` with masked literals
+ * as MASK_FILL; only the last one can be reached walking back, because
+ * MASK_FILL is neither a space nor a word character.
+ */
+function regexCanStartAfter(line: string, at: number, maskStart: number, maskEnd: number): boolean {
+  const charAt = (k: number) => (k >= maskStart && k < maskEnd ? MASK_FILL : line[k]!)
+  let end = at
+  while (end > 0 && TRIMMED.test(charAt(end - 1))) end--
+  if (end === 0) return true
+  if (REGEX_ALLOWED_AFTER_CHAR.has(charAt(end - 1))) return true
+  // What `/[A-Za-z_$][A-Za-z0-9_$]*$/` matches before the spaces.
+  let start = end
+  while (start > 0 && WORD_CHAR.test(charAt(start - 1))) start--
+  while (start < end && DIGIT.test(charAt(start))) start++
+  return start < end && REGEX_ALLOWED_AFTER_WORD.has(line.slice(start, end))
 }
 
 const WORD_CHAR = /[A-Za-z0-9_$]/
 const DIGIT = /[0-9]/
 
 /**
- * What `/[A-Za-z_$][A-Za-z0-9_$]*$/` matches at the end of `text`. The regex is
- * tried again from every character of a long identifier run that doesn't
- * reach the end (`aaaa…a)`), which is quadratic; this walks the run once.
+ * End index (exclusive, incl. flags) of a regex literal starting at `start`,
+ * or -1.
+ *
+ * The scan from a `/` depends only on where it is and whether it is inside a
+ * class. One that runs off the end of the line marks every such state it
+ * passed in `dead`, and a later scan that reaches one stops there: otherwise
+ * each `/` in a line of `/[` scanned to the end again, quadratic.
  */
-function trailingWord(text: string): string | undefined {
-  let start = text.length
-  while (start > 0 && WORD_CHAR.test(text[start - 1]!)) start--
-  while (start < text.length && DIGIT.test(text[start]!)) start++
-  return start < text.length ? text.slice(start) : undefined
-}
-
-/** End index (exclusive, incl. flags) of a regex literal starting at `start`, or -1. */
-function regexEnd(line: string, start: number): number {
+function regexEnd(line: string, start: number, dead: Uint8Array): number {
   let i = start + 1
   let inClass = false
   let body = 0
+  const passed: number[] = []
 
   for (; i < line.length; i++) {
+    const state = 2 * i + (inClass ? 1 : 0)
+    if (dead[state]) break
+    passed.push(state)
     const ch = line[i]!
     if (ch === "\\") {
       i++
@@ -121,6 +145,7 @@ function regexEnd(line: string, start: number): number {
     }
     body++
   }
+  for (const state of passed) dead[state] = 1
   return -1 // unterminated — treat as division/other, don't mask
 }
 

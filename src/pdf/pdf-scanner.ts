@@ -13,6 +13,8 @@
  * by analyzing the raw PDF byte structure directly.
  */
 
+import { firstEnclosed, matchFollowedBy } from "../utils/text.js"
+
 interface PdfFinding {
   severity: "critical" | "high" | "medium" | "low" | "info"
   type: string
@@ -58,13 +60,19 @@ const DANGEROUS_PDF_PATTERNS: Array<{
   { pattern: /unescape\s*\(/i, type: "JS_OBFUSCATION", severity: "high", description: "PDF uses unescape() (common obfuscation)" },
 ]
 
-const SUSPICIOUS_URLS: RegExp[] = [
+const SUSPICIOUS_URLS: Array<{ test(text: string): boolean }> = [
   /bit\.ly/i,
   /tinyurl\.com/i,
   /goo\.gl/i,
   /is\.gd/i,
   /ngrok\.io/i,
-  /raw\.githubusercontent\.com.*\.(exe|bat|ps1|sh)/i,
+  // `raw.githubusercontent.com` then `.exe` (and so on) later on the line:
+  // `/raw\.githubusercontent\.com.*\.(exe|bat|ps1|sh)/i`, decided from the
+  // first match on each line instead of from every one.
+  {
+    test: (text: string) =>
+      matchFollowedBy(text, /raw\.githubusercontent\.com/gi, /\.(exe|bat|ps1|sh)/i, true),
+  },
   /pastebin\.com\/raw/i,
   /transfer\.sh/i,
   /discord\.gg/i,
@@ -143,9 +151,11 @@ export function scanPdfBytes(bytes: Uint8Array): PdfScanResult {
     })
   }
 
-  const producerMatch = rawText.match(/\/Producer\s*\(([^)]+)\)/i)
-  const creatorMatch = rawText.match(/\/Creator\s*\(([^)]+)\)/i)
-  const toolString = (producerMatch?.[1] || "") + (creatorMatch?.[1] || "")
+  // rawText.match(/\/Producer\s*\(([^)]+)\)/i)?.[1], without scanning to the
+  // next `)` from every `/Producer(`.
+  const producer = firstEnclosed(rawText, /\/Producer\s*\(/gi, ")", 1)
+  const creator = firstEnclosed(rawText, /\/Creator\s*\(/gi, ")", 1)
+  const toolString = (producer || "") + (creator || "")
 
   if (MALWARE_TOOLS.test(toolString)) {
     findings.push({
@@ -156,7 +166,7 @@ export function scanPdfBytes(bytes: Uint8Array): PdfScanResult {
   }
 
   const streamCount = (rawText.match(/stream\r?\n/g) || []).length
-  const encodedStreams = (rawText.match(/\/Filter\s*\[?\s*\/[A-Z]/g) || []).length
+  const encodedStreams = (rawText.match(/\/Filter\s*(?:\[\s*)?\/[A-Z]/g) || []).length
 
   if (streamCount > 5 && encodedStreams > streamCount * 0.8) {
     findings.push({

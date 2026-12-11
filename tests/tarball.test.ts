@@ -214,6 +214,22 @@ describe("readRepoTarball", () => {
     expect(new TextDecoder().decode(result.files.get(deep)!)).toBe("deep content\n")
   })
 
+  it("finds the path in a pax header that starts with a long run of digits, quickly", async () => {
+    // `\d+ path=` was retried from every digit of the run: seconds on 0.13.0
+    // for a header of 40,000 digits, within the 64 KB header limit.
+    const deep = `${"nested/".repeat(20)}module.js`
+    const body = `${"0".repeat(40_000)}\n99 path=${ROOT}/${deep}\n`
+    const start = Date.now()
+    const result = await read(
+      [deep],
+      tarball({}, { extras: [tarEntry(`${ROOT}/PaxHeaders/x`, body, "x"), tarEntry("ignored-name", "deep content\n")] })
+    )
+    expect(Date.now() - start).toBeLessThan(1000)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(new TextDecoder().decode(result.files.get(deep)!)).toBe("deep content\n")
+  }, 60_000)
+
   it("reads a path carried by a GNU long-name header", async () => {
     const deep = `${"long/".repeat(30)}mod.js`
     const result = await read(

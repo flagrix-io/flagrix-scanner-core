@@ -365,15 +365,46 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
+/**
+ * The first match of `/(?:^|\n)[ \t]*(?:async\s+)?<name>\s*\([^)]*\)\s*\{/`,
+ * a method or function body named `name`, in linear time. The regex scanned
+ * to the next `)` from every line that starts with `name(`, quadratic in a
+ * file of them with no `)`. Here the next `)` is found once and shared by
+ * every header before it. The match is given up to its `{`.
+ */
+function methodDefinition(escapedName: string) {
+  const header = new RegExp(`(?:^|\\n)[ \\t]*(?:async\\s+)?${escapedName}\\s*\\(`, "g")
+  const body = /\s*\{/y
+  return {
+    exec(text: string): { index: number; 0: string } | null {
+      let close = -1
+      let opensBody = false
+      header.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = header.exec(text)) !== null) {
+        const argsStart = match.index + match[0].length
+        if (close < argsStart) {
+          close = text.indexOf(")", argsStart)
+          if (close === -1) return null
+          body.lastIndex = close + 1
+          opensBody = body.test(text)
+        }
+        if (opensBody) return { index: match.index, 0: text.slice(match.index, body.lastIndex) }
+      }
+      return null
+    },
+  }
+}
+
 function findNamedHandlerRange(
   content: string,
   name: string
 ): { start: number; end: number } | null {
   const escaped = escapeRegExp(name)
-  const defPatterns = [
+  const defPatterns: Array<{ exec(text: string): { index: number; 0: string } | null }> = [
     new RegExp(`\\b(?:async\\s+)?function\\s+${escaped}\\s*\\(`),
     new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=`),
-    new RegExp(`(?:^|\\n)[ \\t]*(?:async\\s+)?${escaped}\\s*\\([^)]*\\)\\s*\\{`),
+    methodDefinition(escaped),
   ]
   for (const pattern of defPatterns) {
     const match = pattern.exec(content)
@@ -488,10 +519,12 @@ export function applyYaraRules(
   rules: YaraRule[],
   filePath: string,
   scopePath = filePath,
-  matchFilePath?: string
+  matchFilePath?: string,
+  // False for a file in a test folder that something runs on install,
+  // commit or agent start: it's read like any other.
+  isTest = isTestFile(scopePath)
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
-  const isTest = isTestFile(scopePath)
   const rawBaseName = filePath.split("/").pop() ?? filePath
   const canonicalMatchBaseName =
     matchFilePath !== undefined

@@ -175,6 +175,31 @@ if (!result.scanSummary.complete) {
 other reason; those do not stop the scan, since one bad response says nothing
 about the next file.
 
+It is `"executed-file-too-large"` when a file that runs on clone, install,
+commit or agent start was over the 1 MB read limit: a Git hook (including one in
+a `core.hooksPath` folder), a Git config, an MCP or agent config, another
+executed config such as `tailwind.config.js` or `.npm-extension.mjs`, an
+install-hook script or a script a hook or config runs, and any file those
+scripts `import` or `require`. Padding one past the limit would otherwise leave
+it unread and the scan clean. `scanSummary.unreadExecutedFiles` lists them.
+
+A data file such as `data.json` that an install script requires counts too. The
+scanner reads a required file and matches it like the script, because a payload
+can sit in data the script decodes and runs, so an unread one is a gap in what
+runs on install. Other files over the limit, such as a bundle, a data file
+nothing that runs requires, or a script only `build` or `test` runs, are skipped
+as `too-large` without affecting `complete`.
+
+Test folders and test-named files (`test/`, `__tests__/`, `*.test.js`,
+`*-test.js`, fixtures and so on) are read as test code: their string literals
+are fixtures, and most checks skip them. That changes when something outside a
+test folder runs the file on clone, install, commit or agent start, such as
+`"postinstall": "node test/setup.js"`, a Husky hook running `node test/hook.js`,
+`core.hooksPath tests/hooks`, or an MCP server at `tests/server.js`. Then it is
+scanned like any other file, its imports too, and counts as executed if it is
+too large to read. A hook- or config-named file inside a test folder that
+nothing points at, like `test/fixtures/repo/.husky/pre-commit`, stays skipped.
+
 ## What a 404 means
 
 GitHub answers `404` rather than `403` for a repository the caller may not see, so "not found" really means "not visible to you". `githubNotFoundError(hasToken)` splits the two cases, because they have different fixes:

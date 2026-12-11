@@ -8,6 +8,7 @@
  */
 
 import type { GitHubFinding, OsvMaliciousFeed } from "../types/index.js"
+import { firstEnclosed, splitOnOr } from "../utils/text.js"
 
 export interface DeclaredDependency {
   ecosystem: "npm" | "pypi"
@@ -89,7 +90,7 @@ function declaredMatch(spec: string, affected: readonly string[]): "exact" | "ra
   const alias = specifier.match(/^npm:.+@([^@]+)$/)
   if (alias) specifier = alias[1]!
   let result: "exact" | "range" | null = null
-  for (const part of specifier.split(/\s*\|\|\s*/)) {
+  for (const part of splitOnOr(specifier)) {
     const base = part.match(VERSION_TOKEN)?.[0]
     if (!base) continue
     // Taking the part's first version token as the version it resolves to
@@ -109,7 +110,9 @@ function declaredMatch(spec: string, affected: readonly string[]): "exact" | "ra
       declaredRange && !/[<>]/.test(entry) ? inAffected(entry, part) : inAffected(base, entry)
     )
     if (!hit) continue
-    if (/^\s*(?:={1,3}|v)?\s*\d/.test(part) && !/[\s,]/.test(part.trim().replace(/^={1,3}\s*/, ""))) return "exact"
+    // `(?:op\s*)?`, not `op?\s*`, after `\s*`: two optional runs of spaces
+    // split a long run every way before failing.
+    if (/^\s*(?:(?:={1,3}|v)\s*)?\d/.test(part) && !/[\s,]/.test(part.trim().replace(/^={1,3}\s*/, ""))) return "exact"
     result = "range"
   }
   return result
@@ -213,8 +216,10 @@ const REQUIREMENT = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;#]
 export function pythonDependencies(content: string, file: string): DeclaredDependency[] {
   let lines: string[]
   if (file.endsWith("setup.py")) {
-    const block = content.match(/install_requires\s*=\s*\[([^\]]{0,20000})\]/)
-    lines = block ? [...block[1]!.matchAll(/["']([^"'\n]+)["']/g)].map((m) => m[1]!) : []
+    // content.match(/install_requires\s*=\s*\[([^\]]{0,20000})\]/)?.[1], which
+    // scanned up to 20,000 characters from every `install_requires`.
+    const block = firstEnclosed(content, /install_requires\s*=\s*\[/g, "]", 0, 20_000)
+    lines = block !== null ? [...block.matchAll(/["']([^"'\n]+)["']/g)].map((m) => m[1]!) : []
   } else {
     lines = content.split("\n")
   }
