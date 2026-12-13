@@ -357,6 +357,17 @@ export interface GitHubScanResult extends RiskAssessment {
 
 // ─── GitHub user ─────────────────────────────────────────────────────────────
 
+export interface GitHubUserRepoSummary {
+  name: string
+  fullName: string
+  defaultBranch: string
+  pushedAt: string | null
+  stargazersCount: number
+  htmlUrl: string
+  language: string | null
+  description: string | null
+}
+
 export interface GitHubUserFeatures {
   username: string
   accountAgeDays: number
@@ -375,6 +386,8 @@ export interface GitHubUserFeatures {
   veryRecentEventCount: number
   profileUrl: string
   scannedAt: string
+  /** Most recently updated owned non-fork public repos (capped at 6). */
+  recentRepos?: GitHubUserRepoSummary[]
 }
 
 export interface GitHubUserScanResult {
@@ -389,6 +402,8 @@ export interface GitHubUserScanResult {
   followers: number
   publicRepos: number
   scannedAt: string
+  /** Most recently updated owned non-fork public repos (capped at 6). */
+  recentRepos?: GitHubUserRepoSummary[]
 }
 
 // ─── PDF / Document ──────────────────────────────────────────────────────────
@@ -551,6 +566,18 @@ export interface RepoScanOptions {
    * per-file path, and `scanSummary.readMode` reports which one ran.
    */
   tarball?: boolean
+  /**
+   * Fetch file contents from `raw.githubusercontent.com/{owner}/{repo}/{sha}/{path}`
+   * instead of `api.github.com/repos/.../contents/...` when not reading a tarball.
+   *
+   * Built for browser origins (such as `flagrix.io/scan`) where `codeload.github.com`
+   * does not send `Access-Control-Allow-Origin: *`, while `raw.githubusercontent.com`
+   * serves public files with CORS `*` and does not count against GitHub's 60 req/hr
+   * unauthenticated REST API quota. Sends no custom headers so browsers skip CORS
+   * preflight; when `githubToken` is set and the repo is private (or raw returns 404),
+   * reads transparently fall back to the authenticated Contents API.
+   */
+  rawContent?: boolean
 }
 
 /** Packages malicious in every version (`all`) or in the listed `versions`. */

@@ -50,6 +50,10 @@ interface GitHubTreeResponse {
   truncated: boolean
 }
 
+function encodeGitHubPath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/")
+}
+
 export async function scanGitHubRepo(
   repo: GitHubRepoInfo,
   options: RepoScanOptions
@@ -63,10 +67,14 @@ export async function scanGitHubRepo(
     headers["Authorization"] = `Bearer ${options.githubToken}`
   }
 
+  const encodedOwner = encodeURIComponent(repo.owner)
+  const encodedRepo = encodeURIComponent(repo.repo)
+
   let branch = repo.branch
+  let repoIsPrivate: boolean | undefined
   if (!branch) {
     const repoResponse = await fetch(
-      `https://api.github.com/repos/${repo.owner}/${repo.repo}`,
+      `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`,
       { headers }
     )
     if (repoResponse.status === 404) {
@@ -77,6 +85,9 @@ export async function scanGitHubRepo(
     }
     const repoData = await repoResponse.json()
     branch = repoData.default_branch || "main"
+    if (typeof repoData.private === "boolean") {
+      repoIsPrivate = repoData.private
+    }
   }
 
   // Pin the scan to the branch's current commit so the whole read — tree
@@ -84,7 +95,7 @@ export async function scanGitHubRepo(
   // change between requests (or between scan and clone) while the verdict
   // silently keeps referring to content nobody can see anymore (TOCTOU).
   const commitResponse = await fetch(
-    `https://api.github.com/repos/${repo.owner}/${repo.repo}/commits/${encodeURIComponent(branch)}`,
+    `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/commits/${encodeURIComponent(branch)}`,
     { headers }
   )
   if (commitResponse.status === 404) {
@@ -95,7 +106,7 @@ export async function scanGitHubRepo(
   }
   const commitSha: string = (await commitResponse.json()).sha
 
-  const treeUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/git/trees/${commitSha}?recursive=1`
+  const treeUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/git/trees/${commitSha}?recursive=1`
   const treeResponse = await fetch(treeUrl, { headers })
 
   if (treeResponse.status === 404) {
@@ -188,6 +199,12 @@ export async function scanGitHubRepo(
   // refused too: abandon queued requests that have not started yet while
   // letting in-flight ones finish.
   let apiRateLimited = false
+  let rawRateLimited = false
+  // Private repos cannot be fetched from raw.githubusercontent.com in a
+  // browser (GitHub rejects CORS preflight with Authorization on that host),
+  // so authenticated private repos read through the Contents API directly.
+  let useApiContents = !options.rawContent || (Boolean(options.githubToken) && repoIsPrivate === true)
+
   const readFile: FileTreeReader = async (entry) => {
     const fromTarball = tarballFiles?.get(entry.path)
     if (fromTarball) {
@@ -195,9 +212,38 @@ export async function scanGitHubRepo(
       return { state: "read", content: fromTarball }
     }
 
+    const encodedPath = encodeGitHubPath(entry.path)
+
+    if (!useApiContents) {
+      if (rawRateLimited) return { state: "rate-limited" }
+
+      // No custom headers: keeps this a CORS-simple GET on raw.githubusercontent.com
+      // (zero preflight, zero REST API rate-limit usage).
+      const rawUrl = `https://raw.githubusercontent.com/${encodedOwner}/${encodedRepo}/${commitSha}/${encodedPath}`
+      const rawResponse = await fetch(rawUrl)
+
+      if (rawResponse.ok) {
+        const bytes = new Uint8Array(await rawResponse.arrayBuffer())
+        return { state: "read", content: bytes }
+      }
+
+      // When a branch was supplied explicitly, `/repos/{owner}/{repo}` was
+      // skipped so `repoIsPrivate` is unknown. A 404 from raw while carrying a
+      // token usually means a private repo — flip to the Contents API and
+      // retry this file immediately.
+      if (rawResponse.status === 404 && options.githubToken && repoIsPrivate !== false) {
+        useApiContents = true
+      } else if (rawResponse.status === 429 || isRateLimitResponse(rawResponse)) {
+        rawRateLimited = true
+        return { state: "rate-limited" }
+      } else {
+        return { state: "failed" }
+      }
+    }
+
     if (apiRateLimited) return { state: "rate-limited" }
 
-    const contentUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/contents/${entry.path}?ref=${commitSha}`
+    const contentUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/contents/${encodedPath}?ref=${commitSha}`
     const contentResponse = await fetch(contentUrl, { headers })
 
     if (!contentResponse.ok) {

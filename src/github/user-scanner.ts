@@ -7,6 +7,7 @@
 
 import type {
   GitHubUserFeatures,
+  GitHubUserRepoSummary,
   GitHubUserScanResult,
   ProfileCondition,
   ProfileRiskRule,
@@ -31,9 +32,18 @@ interface GitHubAPIUser {
 }
 
 interface GitHubAPIRepo {
+  name?: string
+  full_name?: string
+  default_branch?: string
+  pushed_at?: string | null
+  html_url?: string
+  language?: string | null
+  description?: string | null
   stargazers_count: number
   fork: boolean
 }
+
+const MAX_RECENT_REPOS = 6
 
 interface GitHubAPIEvent {
   created_at: string
@@ -64,14 +74,15 @@ async function fetchUserFeatures(
   // round trips in sequence was the whole cost of a profile scan. Errors are
   // still reported in the original order — the user lookup first, so a
   // missing account reads as "not found" rather than as a repo failure.
+  const encodedUser = encodeURIComponent(username)
   const [userResponse, reposResponse, eventsResponse] = await Promise.all([
-    fetch(`https://api.github.com/users/${username}`, { headers }),
+    fetch(`https://api.github.com/users/${encodedUser}`, { headers }),
     fetch(
-      `https://api.github.com/users/${username}/repos?per_page=100&sort=updated`,
+      `https://api.github.com/users/${encodedUser}/repos?per_page=100&sort=updated`,
       { headers }
     ),
     fetch(
-      `https://api.github.com/users/${username}/events/public?per_page=30`,
+      `https://api.github.com/users/${encodedUser}/events/public?per_page=30`,
       { headers }
     ),
   ])
@@ -95,6 +106,20 @@ async function fetchUserFeatures(
   const ownedRepos = repos.filter((r) => !r.fork)
   const totalStars = repos.reduce((sum, r) => sum + r.stargazers_count, 0)
   const repoStarRatio = ownedRepos.length === 0 ? 0 : totalStars / ownedRepos.length
+
+  const recentRepos: GitHubUserRepoSummary[] = ownedRepos
+    .filter((r): r is GitHubAPIRepo & { name: string } => typeof r.name === "string" && r.name.length > 0)
+    .slice(0, MAX_RECENT_REPOS)
+    .map((r) => ({
+      name: r.name,
+      fullName: r.full_name || `${user.login}/${r.name}`,
+      defaultBranch: r.default_branch || "",
+      pushedAt: r.pushed_at ?? null,
+      stargazersCount: r.stargazers_count ?? 0,
+      htmlUrl: r.html_url || `https://github.com/${encodeURIComponent(user.login)}/${encodeURIComponent(r.name)}`,
+      language: r.language ?? null,
+      description: r.description ?? null,
+    }))
 
   const recentEvents = events.filter(
     (e) => (now - new Date(e.created_at).getTime()) / 86400000 <= 90
@@ -121,6 +146,7 @@ async function fetchUserFeatures(
     veryRecentEventCount: veryRecentEvents.length,
     profileUrl: `https://github.com/${username}`,
     scannedAt: new Date().toISOString(),
+    ...(recentRepos.length > 0 ? { recentRepos } : {}),
   }
 }
 
@@ -210,6 +236,7 @@ function scoreUserProfile(
     followers: features.followers,
     publicRepos: features.publicRepos,
     scannedAt: features.scannedAt,
+    ...(features.recentRepos ? { recentRepos: features.recentRepos } : {}),
   }
 }
 
