@@ -2443,11 +2443,12 @@ describe("install hooks scored by what they can do", () => {
 describe("the verdict floor for configs a tool executes", () => {
   const PADDING = {
     id: "HIDDEN_CODE_WHITESPACE_PADDING", name: "padding",
-    pattern: String.raw`[ \t]{200,}\S`, description: "code pushed off-screen",
+    pattern: String.raw`(?<![ \t])[ \t]{300,}(?![ \t])[^\n]{0,400}?(?:\beval\s*\(|new\s+Function|global\s*\[\s*['"]|_0x[0-9a-f]{3,}|atob\s*\(|fromCharCode|child_process|require\s*\()`,
+    description: "code pushed off-screen",
     tags: [], severity: "high" as const, confidence: "medium" as const,
     fileExtensions: [".js", ".cjs", ".mjs", ".ts"]
   }
-  const padded = `module.exports = { content: [] };${" ".repeat(400)}void 0\n`
+  const padded = `module.exports = { content: [] };${" ".repeat(400)}global["x"]\n`
 
   it("does not call a repo safe to clone over a padded tailwind.config.js", async () => {
     global.fetch = mockGitHubApi({ "tailwind.config.js": padded }) as unknown as typeof fetch
@@ -2584,14 +2585,14 @@ describe("lifecycle closure, npm 12 extensions, git hooks, and AI-agent configs"
     const PADDING = {
       id: "HIDDEN_CODE_WHITESPACE_PADDING",
       name: "padding",
-      pattern: String.raw`[ \t]{200,}\S`,
+      pattern: String.raw`(?<![ \t])[ \t]{300,}(?![ \t])[^\n]{0,400}?(?:\beval\s*\(|new\s+Function|global\s*\[\s*['"]|_0x[0-9a-f]{3,}|atob\s*\(|fromCharCode|child_process|require\s*\()`,
       description: "code pushed off-screen",
       tags: [],
       severity: "high" as const,
       confidence: "medium" as const,
       fileExtensions: [".js", ".cjs", ".mjs", ".ts"],
     }
-    const padded = `export default {};${" ".repeat(400)}void 0\n`
+    const padded = `export default {};${" ".repeat(400)}global["x"]\n`
 
     global.fetch = mockGitHubApi({
       ".npm-extension.mjs": padded,

@@ -22,7 +22,7 @@ All analysis happens on the caller's device — there is no Flagrix backend and 
 
 ## What gets scanned
 
-A repo scan reads code files (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.py`, `.rb`, `.php`, `.go`, `.sh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.vbs`) plus dependency manifests (`package.json`, lockfiles, `requirements.txt`, `setup.py`, and similar), capped at **200 files** and **1 MB per file** per scan.
+A repo scan reads code files (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.py`, `.rb`, `.php`, `.go`, `.sh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.vbs`) plus dependency manifests (`package.json`, lockfiles, `requirements.txt`, `setup.py`, `pnpm-workspace.yaml`, and similar), capped at **200 files** and **1 MB per file** per scan.
 
 When more source files are eligible than the cap allows, they are read in priority order: build and install scripts first (`scripts/`, `bin/`, `*.config.js`, `(pre|post)install.*`, dot-dir scripts), then ordinary source, then tests and samples, then generated or vendored artifacts (`dist/`, `*.min.js`) — every data-driven rule skips test files anyway, so spending the budget on them crowds out the code that actually runs on a clone. Files of equal priority keep tree order, and the order is also the fetch order, so a scan cut short by the rate limit has already read what matters most.
 
@@ -199,6 +199,20 @@ test folder runs the file on clone, install, commit or agent start, such as
 scanned like any other file, its imports too, and counts as executed if it is
 too large to read. A hook- or config-named file inside a test folder that
 nothing points at, like `test/fixtures/repo/.husky/pre-commit`, stays skipped.
+
+Install hooks in a package.json below the root count as install hooks too, with
+the same severity, even when no workspace list names the folder. A README that
+says `cd server && npm install` runs them, and fake coding assignments split
+`frontend/` and `backend/` with the payload in the backend's hook. What changes
+is the text: a finding from such a hook ends with where it runs, like
+``The hook runs on `npm install` in "backend/".``, and a finding in a file only
+such a hook runs says which hook runs it. The package manager comes from the
+folder's `packageManager` field, then its lockfile, else npm. Hooks at the root,
+and in workspaces declared by that root in `workspaces` or `pnpm-workspace.yaml`
+(matching npm and pnpm — a member's own nested `workspaces` don't chain from the
+root, and brace or character-class globs fall back to the nested wording), run
+on install of the repository and keep their text, as do findings in a committed
+`node_modules/`.
 
 ## What a 404 means
 
