@@ -91,12 +91,16 @@ import {
   isTestFile,
 } from "../rules/rule-matcher.js"
 import {
+  compileWorkspacePatterns,
+  createMatchBudget,
   installFolder,
   LOCKFILE_PACKAGE_MANAGERS,
   packageManagerFromField,
+  workspaceFolderKey,
   workspacePatternsFromManifest,
   workspacePatternsFromPnpmYaml,
   type PackageManager,
+  type WorkspacePattern,
 } from "../utils/workspaces.js"
 
 // High-risk files to always check
@@ -2466,18 +2470,18 @@ export async function scanFileTree(
     isGitFilePath(path) ||
     npmExtensionFiles.has(path)
   const installHooks: InstallHook[] = []
-  // Workspace patterns and `packageManager` by folder (canonical in
-  // archives), from package.json and pnpm-workspace.yaml.
-  const workspacePatternsByDir = new Map<string, string[]>()
+  // Workspace patterns by folder key (see `workspaceFolderKey`): npm, yarn
+  // and bun read package.json `workspaces`, pnpm reads only
+  // pnpm-workspace.yaml. Also each folder's `packageManager`.
+  const manifestWorkspaces = new Map<string, string[]>()
+  const pnpmWorkspaces = new Map<string, string[]>()
   const packageManagerByDir = new Map<string, PackageManager>()
-  const dirKey = (dir: string) => (projectRoots.caseInsensitive ? canonicalizeRelPath(dir) : dir)
-  const installFolderMemo = new Map<string, string | null>()
-  const recordWorkspacePatterns = (dir: string, patterns: readonly string[]) => {
-    if (patterns.length === 0) return
+  const dirKey = (dir: string) => workspaceFolderKey(dir, projectRoots.caseInsensitive)
+  const recordWorkspacePatterns = (store: Map<string, string[]>, dir: string, patterns: readonly string[]) => {
     const key = dirKey(dir)
-    const list = workspacePatternsByDir.get(key)
-    if (list) list.push(...patterns)
-    else workspacePatternsByDir.set(key, [...patterns])
+    // The first package.json or pnpm-workspace.yaml read for a folder wins
+    // (a symlink alias can name the same folder twice).
+    if (!store.has(key)) store.set(key, [...patterns])
   }
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
@@ -3314,10 +3318,15 @@ export async function scanFileTree(
       ) => {
         try {
           const pkg = JSON.parse(content) as Record<string, unknown>
-          const manifestDir = manifestPath.includes("/") ? manifestPath.slice(0, manifestPath.lastIndexOf("/")) : ""
-          recordWorkspacePatterns(manifestDir, workspacePatternsFromManifest(pkg))
-          const manager = packageManagerFromField(pkg.packageManager)
-          if (manager && !packageManagerByDir.has(dirKey(manifestDir))) packageManagerByDir.set(dirKey(manifestDir), manager)
+          try {
+            const manifestDir = manifestPath.includes("/") ? manifestPath.slice(0, manifestPath.lastIndexOf("/")) : ""
+            const declared = workspacePatternsFromManifest(pkg)
+            if (declared.length > 0) recordWorkspacePatterns(manifestWorkspaces, manifestDir, declared)
+            const manager = packageManagerFromField(pkg.packageManager)
+            if (manager && !packageManagerByDir.has(dirKey(manifestDir))) packageManagerByDir.set(dirKey(manifestDir), manager)
+          } catch {
+            // Workspaces only change wording; never stop the scan for them.
+          }
           if (runDepChecks) {
             if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
             declaredDependencies.push(...npmDependencies(pkg, manifestPath))
@@ -3393,10 +3402,15 @@ export async function scanFileTree(
       }
 
       if (fileMatchPath === "pnpm-workspace.yaml" || fileMatchPath.endsWith("/pnpm-workspace.yaml")) {
-        recordWorkspacePatterns(
-          file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "",
-          workspacePatternsFromPnpmYaml(content)
-        )
+        try {
+          recordWorkspacePatterns(
+            pnpmWorkspaces,
+            file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "",
+            workspacePatternsFromPnpmYaml(content)
+          )
+        } catch {
+          // Workspaces only change wording; never stop the scan for them.
+        }
       }
 
       const isDirectManifest = fileMatchPath.endsWith("package.json")
@@ -3976,41 +3990,68 @@ export async function scanFileTree(
     }
     const unreadExecutedFiles = [...unreadExecuted].slice(0, MAX_SKIPPED_FILES_LISTED)
 
-    describeNestedInstallHooks(findings, installHooks, {
-      installScriptRules: new Set(
-        yaraRules.filter((rule) => rule.tags?.includes("install-script")).map((rule) => rule.id)
-      ),
-      installFolder: (manifest) => {
-        const dir = dirOfPath(manifest)
-        // A committed dependency's scripts are not something anyone runs
-        // `npm install` in its folder for: its findings keep their text.
-        if (dir.split("/").some((segment) => canonicalizePathSegment(segment) === "node_modules")) return "unknown"
-        const folder = installFolder(dir, {
-          isRepoRoot: (candidate) =>
-            packageJsonProjectRoot(candidate === "" ? "package.json" : `${candidate}/package.json`, projectRoots) !== null,
-          workspacePatterns: (candidate) => workspacePatternsByDir.get(dirKey(candidate)),
-          caseInsensitive: projectRoots.caseInsensitive,
-          memo: installFolderMemo,
-        })
-        if (folder === null) return "repository"
-        const prefix = folder === "" ? "" : `${folder}/`
-        const declared = packageManagerByDir.get(dirKey(folder))
-        const locked = LOCKFILE_PACKAGE_MANAGERS.find(([name]) =>
-          blobsByPath.has(`${prefix}${name}`) ||
-          (projectRoots.caseInsensitive && canonicalBlob(`${prefix}${name}`) !== undefined)
-        )?.[1]
-        return { folder, packageManager: declared ?? locked ?? "npm" }
-      },
-      closure: (hooks) =>
-        installHookClosureResult(
-          hooks,
-          scannedContent,
-          blobExistsForInstallHooks,
-          resolveBlobPathSilently,
-          projectRoots,
-          scriptParseCache
-        ).paths,
-    })
+    // Which package manager installs a folder: its `packageManager`, then
+    // its lockfile, then a pnpm-workspace.yaml in it, else npm.
+    const packageManagerOf = (folder: string): PackageManager => {
+      const key = dirKey(folder)
+      const declared = packageManagerByDir.get(key)
+      if (declared) return declared
+      const prefix = folder === "" ? "" : `${folder}/`
+      const locked = LOCKFILE_PACKAGE_MANAGERS.find(([name]) =>
+        blobsByPath.has(`${prefix}${name}`) ||
+        (projectRoots.caseInsensitive && canonicalBlob(`${prefix}${name}`) !== undefined)
+      )?.[1]
+      if (locked) return locked
+      return pnpmWorkspaces.has(key) ? "pnpm" : "npm"
+    }
+    const compiledWorkspaces = new Map<string, WorkspacePattern[]>()
+    const workspaceKeyLengths = new Set([...manifestWorkspaces.keys(), ...pnpmWorkspaces.keys()].map((key) => key.length))
+    const workspaceBudget = createMatchBudget()
+    try {
+      describeNestedInstallHooks(findings, installHooks, {
+        installScriptRules: new Set(
+          yaraRules.filter((rule) => rule.tags?.includes("install-script")).map((rule) => rule.id)
+        ),
+        installFolder: (manifest) => {
+          const dir = dirOfPath(manifest)
+          // A committed dependency's scripts are not something anyone runs
+          // `npm install` in its folder for: its findings keep their text.
+          if (dir.split("/").some((segment) => canonicalizePathSegment(segment) === "node_modules")) return "unknown"
+          const folder = installFolder(dir, {
+            isRepoRoot: (candidate) =>
+              packageJsonProjectRoot(candidate === "" ? "package.json" : `${candidate}/package.json`, projectRoots) !== null,
+            rootKeyLengths: workspaceKeyLengths,
+            workspacePatterns: (key, ancestor) => {
+              const pnpm = packageManagerOf(ancestor) === "pnpm"
+              const cacheKey = `${pnpm ? "pnpm" : "npm"}\0${key}`
+              let compiled = compiledWorkspaces.get(cacheKey)
+              if (!compiled) {
+                const raw = (pnpm ? pnpmWorkspaces : manifestWorkspaces).get(key) ?? []
+                compiled = compileWorkspacePatterns(raw, projectRoots.caseInsensitive)
+                compiledWorkspaces.set(cacheKey, compiled)
+              }
+              return compiled
+            },
+            caseInsensitive: projectRoots.caseInsensitive,
+            budget: workspaceBudget,
+          })
+          if (folder === undefined) return "unknown"
+          if (folder === null) return "repository"
+          return { folder, packageManager: packageManagerOf(folder) }
+        },
+        closure: (hooks) =>
+          installHookClosureResult(
+            hooks,
+            scannedContent,
+            blobExistsForInstallHooks,
+            resolveBlobPathSilently,
+            projectRoots,
+            scriptParseCache
+          ).paths,
+      })
+    } catch {
+      // Only wording depends on this: findings keep the text they had.
+    }
 
     const rawRiskScore = calculateRawRiskScore(findings)
     const riskScore = calculateRiskScore(findings)

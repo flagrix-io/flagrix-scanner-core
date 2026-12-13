@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest"
 import { scanFileTree } from "../src/index"
 import type { FileTreeEntry, GitHubFinding, SignatureDatabase } from "../src/types/index"
 import {
+  compileWorkspacePatterns,
+  createMatchBudget,
   installFolder,
   isWorkspaceFolder,
   packageManagerFromField,
@@ -171,13 +173,34 @@ describe("install hooks in nested package.json files", () => {
     expect(said("Proj/server/package.json")).toContain('The hook runs on `yarn install` in "Proj/server/".')
   })
 
-  it("names the nested workspace root a member installs from", async () => {
+  it("names the nested workspace root a member installs from, without chaining through another workspace", async () => {
     const result = await scan({
+      "package.json": manifest({}, { workspaces: ["packages/*"] }),
+      "packages/app/package.json": manifest({}, { workspaces: ["sub/*"] }),
+      "packages/app/sub/x/package.json": manifest(DOWNLOAD_HOOK),
       "backend/package.json": manifest({}, { workspaces: ["modules/*"] }),
       "backend/modules/auth/package.json": manifest(DOWNLOAD_HOOK),
     })
     expect(on(result.findings, "backend/modules/auth/package.json", "POSTINSTALL_SCRIPT").description).toContain(
       'The hook runs on `npm install` in "backend/".'
+    )
+    expect(on(result.findings, "packages/app/sub/x/package.json", "POSTINSTALL_SCRIPT").description).toContain(
+      'The hook runs on `npm install` in "packages/app/".'
+    )
+  })
+
+  it("ignores package.json workspaces when a folder uses pnpm-workspace.yaml", async () => {
+    const result = await scan({
+      "package.json": manifest({}, { workspaces: ["legacy/*"] }),
+      "pnpm-workspace.yaml": 'packages:\n  - "apps/*"\n',
+      "apps/web/package.json": manifest(DOWNLOAD_HOOK),
+      "legacy/old/package.json": manifest(DOWNLOAD_HOOK),
+    })
+    expect(on(result.findings, "apps/web/package.json", "POSTINSTALL_SCRIPT").description).not.toContain(
+      "The hook runs on"
+    )
+    expect(on(result.findings, "legacy/old/package.json", "POSTINSTALL_SCRIPT").description).toContain(
+      'The hook runs on `npm install` in "legacy/old/".'
     )
   })
 
@@ -286,11 +309,15 @@ describe("install hooks in nested package.json files", () => {
 })
 
 describe("workspace patterns", () => {
-  it("reads npm, yarn and pnpm lists", () => {
+  it("reads npm, yarn and pnpm lists, including multi-line flow lists and quoted keys", () => {
     expect(workspacePatternsFromManifest({ workspaces: ["a/*", 3, "", "b"] })).toEqual(["a/*", "b"])
     expect(workspacePatternsFromManifest({ workspaces: { packages: ["c/**"] } })).toEqual(["c/**"])
     expect(workspacePatternsFromManifest({ workspaces: "a/*" })).toEqual([])
     expect(workspacePatternsFromPnpmYaml("packages: [apps/*, 'libs/*']\n")).toEqual(["apps/*", "libs/*"])
+    expect(
+      workspacePatternsFromPnpmYaml('"packages": [\n  "apps/*", # web\n  \'libs/*\'\n]\n')
+    ).toEqual(["apps/*", "libs/*"])
+    expect(workspacePatternsFromPnpmYaml("'packages':\n  - tools/*\n")).toEqual(["tools/*"])
     expect(workspacePatternsFromPnpmYaml("packages:\r\n  - \"a/#b\"\r\n  - c # note\r\nonlyBuilt:\r\n  - d\r\n")).toEqual([
       "a/#b",
       "c",
@@ -298,34 +325,60 @@ describe("workspace patterns", () => {
     expect(workspacePatternsFromPnpmYaml("packagesX:\n  - a\n")).toEqual([])
   })
 
-  it("matches folders with *, ?, ** and !", () => {
+  it("matches folders with *, ?, **, !, leading /, \\, and dot-folder defaults", () => {
     expect(isWorkspaceFolder(["packages/*"], "packages/lib")).toBe(true)
     expect(isWorkspaceFolder(["packages/*"], "packages/lib/inner")).toBe(false)
     expect(isWorkspaceFolder(["./packages/*/"], "packages/lib")).toBe(true)
+    expect(isWorkspaceFolder(["/packages/*"], "packages/lib")).toBe(true)
+    expect(isWorkspaceFolder(["packages\\*"], "packages/lib")).toBe(true)
     expect(isWorkspaceFolder(["packages/**"], "packages/a/b/c")).toBe(true)
     expect(isWorkspaceFolder(["**/pkg-?"], "x/y/pkg-1")).toBe(true)
     expect(isWorkspaceFolder(["apps/web"], "apps/web")).toBe(true)
     expect(isWorkspaceFolder(["apps/*", "!apps/old"], "apps/old")).toBe(false)
     expect(isWorkspaceFolder(["!apps/old", "apps/*"], "apps/old")).toBe(false)
+    expect(isWorkspaceFolder(["packages/*", "!packages/b", "packages/b"], "packages/b")).toBe(true)
+    expect(isWorkspaceFolder(["!!packages/b"], "packages/b")).toBe(true)
+    expect(isWorkspaceFolder(["packages/*"], "packages/.hidden")).toBe(false)
+    expect(isWorkspaceFolder(["packages/**"], "packages/.hidden/pkg")).toBe(false)
+    expect(isWorkspaceFolder(["packages/.hidden"], "packages/.hidden")).toBe(true)
     expect(isWorkspaceFolder(["../outside", "/abs"], "outside")).toBe(false)
     expect(isWorkspaceFolder(["Apps/*"], "apps/web")).toBe(false)
     expect(isWorkspaceFolder(["Apps/*"], "apps/web", true)).toBe(true)
   })
 
-  it("finds the folder an install has to run in", () => {
+  it("finds the folder an install has to run in and falls back to unknown when budget runs out", () => {
     const patterns = new Map([
-      ["", ["packages/*"]],
-      ["backend", ["modules/*"]],
+      ["", compileWorkspacePatterns(["packages/*"])],
+      ["backend", compileWorkspacePatterns(["modules/*"])],
     ])
-    const options = {
+    const makeOptions = (budgetSteps?: number) => ({
       isRepoRoot: (dir: string) => dir === "",
-      workspacePatterns: (dir: string) => patterns.get(dir),
+      rootKeyLengths: new Set([...patterns.keys()].map((key) => key.length)),
+      workspacePatterns: (key: string) => patterns.get(key),
+      budget: createMatchBudget(budgetSteps),
+    })
+    expect(installFolder("", makeOptions())).toBeNull()
+    expect(installFolder("packages/lib", makeOptions())).toBeNull()
+    expect(installFolder("backend", makeOptions())).toBe("backend")
+    expect(installFolder("backend/modules/auth", makeOptions())).toBe("backend")
+    expect(installFolder("examples/demo", makeOptions())).toBe("examples/demo")
+
+    // Distinct non-collapsible 32-segment patterns spend the budget and fall back to undefined ("unknown").
+    const heavyPatterns: string[] = []
+    for (let i = 0; i < 60; i++) {
+      const segs = Array.from({ length: 16 }, (_, j) => (j % 2 === 0 ? "**" : `s${i}_${j}`))
+      heavyPatterns.push(segs.join("/"))
     }
-    expect(installFolder("", options)).toBeNull()
-    expect(installFolder("packages/lib", options)).toBeNull()
-    expect(installFolder("backend", options)).toBe("backend")
-    expect(installFolder("backend/modules/auth", options)).toBe("backend")
-    expect(installFolder("examples/demo", options)).toBe("examples/demo")
+    const heavyMap = new Map([["a", compileWorkspacePatterns(heavyPatterns)]])
+    const deep = `a/${Array.from({ length: 120 }, () => "x").join("/")}`
+    expect(
+      installFolder(deep, {
+        isRepoRoot: (dir: string) => dir === "",
+        rootKeyLengths: new Set([1]),
+        workspacePatterns: (key: string) => heavyMap.get(key),
+        budget: createMatchBudget(5000),
+      })
+    ).toBeUndefined()
   })
 
   it("reads the package manager from packageManager", () => {
@@ -335,14 +388,47 @@ describe("workspace patterns", () => {
     expect(packageManagerFromField(7)).toBeUndefined()
   })
 
-  it("stays fast on crafted patterns, folder names and YAML", () => {
-    const start = performance.now()
-    const name = "a".repeat(5000)
-    expect(isWorkspaceFolder([`${"*a".repeat(200)}b`], name)).toBe(false)
-    expect(isWorkspaceFolder([`${"**/".repeat(150)}x`], `${"d/".repeat(500)}y`)).toBe(false)
-    expect(workspacePatternsFromPnpmYaml(`packages:\n${"  - a\n".repeat(10_000)}`).length).toBe(200)
-    expect(workspacePatternsFromPnpmYaml(`packages: ${" ".repeat(200_000)}x\n`)).toEqual([])
-    expect(workspacePatternsFromPnpmYaml(`${"'".repeat(100_000)}#\n`)).toEqual([])
-    expect(performance.now() - start).toBeLessThan(2000)
+  it("stays bounded on ~1 MB flow lists, crafted globs, and deep trees without throwing", async () => {
+    const cpuMs = async (fn: () => void | Promise<void>): Promise<number> => {
+      const start = process.cpuUsage()
+      await fn()
+      const delta = process.cpuUsage(start)
+      return (delta.user + delta.system) / 1000
+    }
+
+    // B1: ~800 KB flow list (400,000 items) must not blow the call stack and stays capped.
+    const hugeFlow = `packages: [${"a,".repeat(400_000)}]`
+    expect(workspacePatternsFromPnpmYaml(hugeFlow).length).toBe(200)
+    const flowScan = await scan({
+      "pnpm-workspace.yaml": hugeFlow,
+      "backend/package.json": manifest(DOWNLOAD_HOOK),
+    })
+    expect(on(flowScan.findings, "backend/package.json", "POSTINSTALL_SCRIPT").severity).toBe("high")
+
+    // Crafted segment globs and YAML lines stay linear in CPU time.
+    const smallCpu = await cpuMs(() => {
+      expect(isWorkspaceFolder([`${"*a".repeat(200)}b`], "a".repeat(5000))).toBe(false)
+      expect(isWorkspaceFolder([`${"**/".repeat(150)}x`], `${"d/".repeat(500)}y`)).toBe(false)
+      expect(workspacePatternsFromPnpmYaml(`packages:\n${"  - a\n".repeat(10_000)}`).length).toBe(200)
+      expect(workspacePatternsFromPnpmYaml(`packages: ${" ".repeat(200_000)}x\n`)).toEqual([])
+      expect(workspacePatternsFromPnpmYaml(`${"'".repeat(100_000)}#\n`)).toEqual([])
+    })
+    expect(smallCpu).toBeLessThan(2000)
+
+    // B2: 200 long `**` patterns + deep hooks stay bounded in CPU time.
+    const deepFiles: Record<string, string> = {
+      "a/package.json": manifest({}, {
+        workspaces: Array.from({ length: 200 }, (_, i) => `${"**/".repeat(168)}z${i}`),
+      }),
+    }
+    const basePrefix = Array.from({ length: 1000 }, () => "a").join("/")
+    for (let i = 0; i < 60; i++) {
+      deepFiles[`${basePrefix}/h${i}/package.json`] = manifest(DOWNLOAD_HOOK)
+    }
+    const deepCpu = await cpuMs(async () => {
+      const res = await scan(deepFiles)
+      expect(res.findings.length).toBeGreaterThan(0)
+    })
+    expect(deepCpu).toBeLessThan(4000)
   })
 })

@@ -208,8 +208,11 @@ is the text: a finding from such a hook ends with where it runs, like
 ``The hook runs on `npm install` in "backend/".``, and a finding in a file only
 such a hook runs says which hook runs it. The package manager comes from the
 folder's `packageManager` field, then its lockfile, else npm. Hooks at the root,
-and in workspaces from `workspaces` or `pnpm-workspace.yaml`, run on install of
-the repository and keep their text, as do findings in a committed `node_modules/`.
+and in workspaces declared by that root in `workspaces` or `pnpm-workspace.yaml`
+(matching npm and pnpm — a member's own nested `workspaces` don't chain from the
+root, and brace or character-class globs fall back to the nested wording), run
+on install of the repository and keep their text, as do findings in a committed
+`node_modules/`.
 
 ## What a 404 means
 
