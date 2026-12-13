@@ -189,18 +189,32 @@ describe("install hooks in nested package.json files", () => {
     )
   })
 
-  it("ignores package.json workspaces when a folder uses pnpm-workspace.yaml", async () => {
+  it("ignores package.json workspaces when a folder uses pnpm-workspace.yaml, and keeps pnpm exclusions final", async () => {
     const result = await scan({
       "package.json": manifest({}, { workspaces: ["legacy/*"] }),
-      "pnpm-workspace.yaml": 'packages:\n  - "apps/*"\n',
+      "pnpm-workspace.yaml": 'packages:\n  - "apps/*"\n  - "packages/*"\n  - "!packages/b"\n  - "packages/b"\n',
       "apps/web/package.json": manifest(DOWNLOAD_HOOK),
+      "packages/b/package.json": manifest(DOWNLOAD_HOOK),
       "legacy/old/package.json": manifest(DOWNLOAD_HOOK),
     })
     expect(on(result.findings, "apps/web/package.json", "POSTINSTALL_SCRIPT").description).not.toContain(
       "The hook runs on"
     )
+    expect(on(result.findings, "packages/b/package.json", "POSTINSTALL_SCRIPT").description).toContain(
+      'The hook runs on `npm install` in "packages/b/".'
+    )
     expect(on(result.findings, "legacy/old/package.json", "POSTINSTALL_SCRIPT").description).toContain(
       'The hook runs on `npm install` in "legacy/old/".'
+    )
+  })
+
+  it("keeps npm order-significant re-inclusion after an exclusion", async () => {
+    const result = await scan({
+      "package.json": manifest({}, { workspaces: ["packages/b", "!packages/b", "packages/b"] }),
+      "packages/b/package.json": manifest(DOWNLOAD_HOOK),
+    })
+    expect(on(result.findings, "packages/b/package.json", "POSTINSTALL_SCRIPT").description).not.toContain(
+      "The hook runs on"
     )
   })
 
@@ -337,6 +351,10 @@ describe("workspace patterns", () => {
     expect(isWorkspaceFolder(["apps/*", "!apps/old"], "apps/old")).toBe(false)
     expect(isWorkspaceFolder(["!apps/old", "apps/*"], "apps/old")).toBe(false)
     expect(isWorkspaceFolder(["packages/*", "!packages/b", "packages/b"], "packages/b")).toBe(true)
+    expect(isWorkspaceFolder(["packages/b", "!packages/b", "packages/b"], "packages/b")).toBe(true)
+    expect(
+      isWorkspaceFolder(["packages/*", "!packages/b", "packages/b"], "packages/b", false, createMatchBudget(), true)
+    ).toBe(false)
     expect(isWorkspaceFolder(["!!packages/b"], "packages/b")).toBe(true)
     expect(isWorkspaceFolder(["packages/*"], "packages/.hidden")).toBe(false)
     expect(isWorkspaceFolder(["packages/**"], "packages/.hidden/pkg")).toBe(false)
@@ -363,20 +381,20 @@ describe("workspace patterns", () => {
     expect(installFolder("backend/modules/auth", makeOptions())).toBe("backend")
     expect(installFolder("examples/demo", makeOptions())).toBe("examples/demo")
 
-    // Distinct non-collapsible 32-segment patterns spend the budget and fall back to undefined ("unknown").
+    // Distinct non-collapsible 32-segment patterns spend the production 4M-step budget and fall back to undefined ("unknown").
     const heavyPatterns: string[] = []
-    for (let i = 0; i < 60; i++) {
-      const segs = Array.from({ length: 16 }, (_, j) => (j % 2 === 0 ? "**" : `s${i}_${j}`))
+    for (let i = 0; i < 200; i++) {
+      const segs = Array.from({ length: 32 }, (_, j) => (j % 2 === 0 ? "**" : `s${i}_${j}`))
       heavyPatterns.push(segs.join("/"))
     }
     const heavyMap = new Map([["a", compileWorkspacePatterns(heavyPatterns)]])
-    const deep = `a/${Array.from({ length: 120 }, () => "x").join("/")}`
+    const deep = `a/${Array.from({ length: 1000 }, () => "x").join("/")}`
     expect(
       installFolder(deep, {
         isRepoRoot: (dir: string) => dir === "",
         rootKeyLengths: new Set([1]),
         workspacePatterns: (key: string) => heavyMap.get(key),
-        budget: createMatchBudget(5000),
+        budget: createMatchBudget(),
       })
     ).toBeUndefined()
   })

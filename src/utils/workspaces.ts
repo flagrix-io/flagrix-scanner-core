@@ -192,7 +192,9 @@ export interface WorkspacePattern {
  */
 export function compileWorkspacePatterns(raw: readonly string[], caseInsensitive = false): WorkspacePattern[] {
   const compiled: WorkspacePattern[] = []
-  const seen = new Set<string>()
+  const lastSeenAt = new Map<string, number>()
+  let lastPosIndex = -1
+  let lastNegIndex = -1
   for (let i = 0; i < raw.length && compiled.length < MAX_WORKSPACE_PATTERNS; i++) {
     let text = raw[i]!.trim()
     if (text === "" || text.length > MAX_PATTERN_LENGTH) continue
@@ -218,8 +220,16 @@ export function compileWorkspacePatterns(raw: readonly string[], caseInsensitive
     if (!valid || segments.length === 0 || segments.length > MAX_PATTERN_SEGMENTS) continue
     const negated = bangs % 2 === 1
     const key = `${negated ? "!" : ""}${segments.join("/")}`
-    if (seen.has(key)) continue
-    seen.add(key)
+    // Deduplicate only when no opposite-sign pattern appeared in between, so
+    // order-significant re-inclusions (`["packages/b", "!packages/b", "packages/b"]`)
+    // stay intact while repeated copies collapse.
+    const prev = lastSeenAt.get(key)
+    const boundary = negated ? lastPosIndex : lastNegIndex
+    if (prev !== undefined && prev > boundary) continue
+    const idx = compiled.length
+    lastSeenAt.set(key, idx)
+    if (negated) lastNegIndex = idx
+    else lastPosIndex = idx
     compiled.push({ negated, segments, fixed: segments.filter((segment) => segment !== "**").length })
   }
   return compiled
@@ -227,12 +237,18 @@ export function compileWorkspacePatterns(raw: readonly string[], caseInsensitive
 
 /**
  * Whether folder segments (below the folder that declares the patterns) are
- * a workspace, the way npm decides: a negation excludes, unless a later
- * positive pattern's own text matches it (`["a/*", "!a/b", "a/b"]` keeps
- * `a/b`). `*` and `**` don't match a name starting with `.`. Throws
- * BudgetSpent once `budget` runs out.
+ * a workspace. Under npm (`excludeAlwaysWins: false`), a later positive
+ * pattern whose own text matches an earlier negation overrides it
+ * (`["a/*", "!a/b", "a/b"]` keeps `a/b`). Under pnpm (`excludeAlwaysWins: true`),
+ * any `!` exclusion always excludes regardless of order. `*` and `**` don't
+ * match a name starting with `.`. Throws BudgetSpent once `budget` runs out.
  */
-function matchesWorkspace(patterns: readonly WorkspacePattern[], path: readonly string[], budget: MatchBudget): boolean {
+function matchesWorkspace(
+  patterns: readonly WorkspacePattern[],
+  path: readonly string[],
+  budget: MatchBudget,
+  excludeAlwaysWins = false
+): boolean {
   if (path.length === 0) return false
   let negations: WorkspacePattern[] = []
   let included = false
@@ -241,7 +257,7 @@ function matchesWorkspace(patterns: readonly WorkspacePattern[], path: readonly 
       negations.push(pattern)
       continue
     }
-    if (negations.length > 0) {
+    if (!excludeAlwaysWins && negations.length > 0) {
       negations = negations.filter((negation) => !matchSegments(negation, pattern.segments, budget))
     }
     if (!included && matchSegments(pattern, path, budget)) included = true
@@ -314,13 +330,22 @@ export function workspaceFolderKey(dir: string, caseInsensitive = false): string
   return caseInsensitive ? dir.split("/").map(canonicalizePathSegment).join("/") : dir
 }
 
+export interface WorkspaceRuleSet {
+  patterns: readonly WorkspacePattern[]
+  /** When true (pnpm-workspace.yaml), any `!` exclusion overrides later inclusions. */
+  excludeAlwaysWins?: boolean
+}
+
 export interface InstallFolderOptions {
   /** The top of the tree or a scanned project root: installing the repository runs its scripts. */
   isRepoRoot: (dir: string) => boolean
   /** Lengths of the keys (see `workspaceFolderKey`) of folders that declare workspaces. */
   rootKeyLengths: ReadonlySet<number>
   /** The compiled patterns of the folder `dir` (key `key`), as its package manager reads them. */
-  workspacePatterns: (key: string, dir: string) => readonly WorkspacePattern[] | undefined
+  workspacePatterns: (
+    key: string,
+    dir: string
+  ) => readonly WorkspacePattern[] | WorkspaceRuleSet | undefined
   caseInsensitive?: boolean
   budget: MatchBudget
 }
@@ -349,9 +374,14 @@ export function installFolder(dir: string, options: InstallFolderOptions): strin
       if (!options.rootKeyLengths.has(lengths[k]!)) continue
       spend(options.budget, lengths[k]! + 1)
       const ancestor = raw.slice(0, k).join("/")
-      const patterns = options.workspacePatterns(key.slice(0, lengths[k]!), ancestor)
-      if (!patterns || patterns.length === 0) continue
-      if (!matchesWorkspace(patterns, keySegments.slice(k), options.budget)) continue
+      const entry = options.workspacePatterns(key.slice(0, lengths[k]!), ancestor)
+      if (!entry) continue
+      const patterns = Array.isArray(entry) ? entry : (entry as WorkspaceRuleSet).patterns
+      const excludeAlwaysWins = Array.isArray(entry)
+        ? false
+        : Boolean((entry as WorkspaceRuleSet).excludeAlwaysWins)
+      if (patterns.length === 0) continue
+      if (!matchesWorkspace(patterns, keySegments.slice(k), options.budget, excludeAlwaysWins)) continue
       if (options.isRepoRoot(ancestor)) return null
       nearest ??= ancestor
     }
@@ -366,10 +396,11 @@ export function isWorkspaceFolder(
   patterns: readonly string[],
   relDir: string,
   caseInsensitive = false,
-  budget: MatchBudget = createMatchBudget()
+  budget: MatchBudget = createMatchBudget(),
+  excludeAlwaysWins = false
 ): boolean {
   const path = workspaceFolderKey(relDir.replace(/\\/g, "/"), caseInsensitive).split("/").filter((segment) => segment !== "")
-  return matchesWorkspace(compileWorkspacePatterns(patterns, caseInsensitive), path, budget)
+  return matchesWorkspace(compileWorkspacePatterns(patterns, caseInsensitive), path, budget, excludeAlwaysWins)
 }
 
 /** A YAML line without its `#` comment (a `#` at the start or after a space, outside quotes). */

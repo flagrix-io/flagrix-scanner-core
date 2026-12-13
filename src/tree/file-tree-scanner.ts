@@ -4030,7 +4030,7 @@ export async function scanFileTree(
                 compiled = compileWorkspacePatterns(raw, projectRoots.caseInsensitive)
                 compiledWorkspaces.set(cacheKey, compiled)
               }
-              return compiled
+              return { patterns: compiled, excludeAlwaysWins: pnpm }
             },
             caseInsensitive: projectRoots.caseInsensitive,
             budget: workspaceBudget,
