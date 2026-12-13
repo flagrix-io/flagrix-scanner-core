@@ -90,6 +90,14 @@ import {
   isObviousPlaceholderSecret,
   isTestFile,
 } from "../rules/rule-matcher.js"
+import {
+  installFolder,
+  LOCKFILE_PACKAGE_MANAGERS,
+  packageManagerFromField,
+  workspacePatternsFromManifest,
+  workspacePatternsFromPnpmYaml,
+  type PackageManager,
+} from "../utils/workspaces.js"
 
 // High-risk files to always check
 const PRIORITY_FILES = [
@@ -101,6 +109,9 @@ const PRIORITY_FILES = [
   ".npmrc",
   ".yarnrc",
   "Makefile",
+  // Read for its workspace list: which nested package.json files a
+  // `pnpm install` at the root installs (see `describeNestedInstallHooks`).
+  "pnpm-workspace.yaml",
 ]
 const PRIORITY_FILES_LOWER = PRIORITY_FILES.map((name) => name.toLowerCase())
 
@@ -2455,6 +2466,19 @@ export async function scanFileTree(
     isGitFilePath(path) ||
     npmExtensionFiles.has(path)
   const installHooks: InstallHook[] = []
+  // Workspace patterns and `packageManager` by folder (canonical in
+  // archives), from package.json and pnpm-workspace.yaml.
+  const workspacePatternsByDir = new Map<string, string[]>()
+  const packageManagerByDir = new Map<string, PackageManager>()
+  const dirKey = (dir: string) => (projectRoots.caseInsensitive ? canonicalizeRelPath(dir) : dir)
+  const installFolderMemo = new Map<string, string | null>()
+  const recordWorkspacePatterns = (dir: string, patterns: readonly string[]) => {
+    if (patterns.length === 0) return
+    const key = dirKey(dir)
+    const list = workspacePatternsByDir.get(key)
+    if (list) list.push(...patterns)
+    else workspacePatternsByDir.set(key, [...patterns])
+  }
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
   const gitHookScriptRefs: Array<{ sourceFile: string; refs: PackageScriptRef[] }> = []
@@ -3290,6 +3314,10 @@ export async function scanFileTree(
       ) => {
         try {
           const pkg = JSON.parse(content) as Record<string, unknown>
+          const manifestDir = manifestPath.includes("/") ? manifestPath.slice(0, manifestPath.lastIndexOf("/")) : ""
+          recordWorkspacePatterns(manifestDir, workspacePatternsFromManifest(pkg))
+          const manager = packageManagerFromField(pkg.packageManager)
+          if (manager && !packageManagerByDir.has(dirKey(manifestDir))) packageManagerByDir.set(dirKey(manifestDir), manager)
           if (runDepChecks) {
             if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
             declaredDependencies.push(...npmDependencies(pkg, manifestPath))
@@ -3362,6 +3390,13 @@ export async function scanFileTree(
             queueHooksFromDir(dir, manifestPath, manifestDir)
           }
         }
+      }
+
+      if (fileMatchPath === "pnpm-workspace.yaml" || fileMatchPath.endsWith("/pnpm-workspace.yaml")) {
+        recordWorkspacePatterns(
+          file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "",
+          workspacePatternsFromPnpmYaml(content)
+        )
       }
 
       const isDirectManifest = fileMatchPath.endsWith("package.json")
@@ -3940,6 +3975,42 @@ export async function scanFileTree(
       }
     }
     const unreadExecutedFiles = [...unreadExecuted].slice(0, MAX_SKIPPED_FILES_LISTED)
+
+    describeNestedInstallHooks(findings, installHooks, {
+      installScriptRules: new Set(
+        yaraRules.filter((rule) => rule.tags?.includes("install-script")).map((rule) => rule.id)
+      ),
+      installFolder: (manifest) => {
+        const dir = dirOfPath(manifest)
+        // A committed dependency's scripts are not something anyone runs
+        // `npm install` in its folder for: its findings keep their text.
+        if (dir.split("/").some((segment) => canonicalizePathSegment(segment) === "node_modules")) return "unknown"
+        const folder = installFolder(dir, {
+          isRepoRoot: (candidate) =>
+            packageJsonProjectRoot(candidate === "" ? "package.json" : `${candidate}/package.json`, projectRoots) !== null,
+          workspacePatterns: (candidate) => workspacePatternsByDir.get(dirKey(candidate)),
+          caseInsensitive: projectRoots.caseInsensitive,
+          memo: installFolderMemo,
+        })
+        if (folder === null) return "repository"
+        const prefix = folder === "" ? "" : `${folder}/`
+        const declared = packageManagerByDir.get(dirKey(folder))
+        const locked = LOCKFILE_PACKAGE_MANAGERS.find(([name]) =>
+          blobsByPath.has(`${prefix}${name}`) ||
+          (projectRoots.caseInsensitive && canonicalBlob(`${prefix}${name}`) !== undefined)
+        )?.[1]
+        return { folder, packageManager: declared ?? locked ?? "npm" }
+      },
+      closure: (hooks) =>
+        installHookClosureResult(
+          hooks,
+          scannedContent,
+          blobExistsForInstallHooks,
+          resolveBlobPathSilently,
+          projectRoots,
+          scriptParseCache
+        ).paths,
+    })
 
     const rawRiskScore = calculateRawRiskScore(findings)
     const riskScore = calculateRiskScore(findings)
@@ -5376,8 +5447,108 @@ export function applyInstallHookCapabilities(
     finding.description =
       `Install hook (${names}) runs local setup only: no download-and-execute, no writes outside the ` +
       `project, no credential or environment access, no obfuscation in ${files.join(", ")}.`
-    finding.codeExplanation =
-      "This script runs on `npm install` (not on clone). It was read in full and does only local setup."
+    finding.codeExplanation = LOCAL_SETUP_EXPLANATION
+  }
+}
+
+const LOCAL_SETUP_EXPLANATION =
+  "This script runs on `npm install` (not on clone). It was read in full and does only local setup."
+
+interface NestedInstallFolder {
+  /** The folder the install has to run in, as spelled in the tree. */
+  folder: string
+  packageManager: PackageManager
+}
+
+interface NestedInstallHookContext {
+  /** Data-driven rules tagged `install-script`: they report on a package.json's install scripts. */
+  installScriptRules: ReadonlySet<string>
+  /**
+   * Where a manifest's install scripts run: on install of the repository
+   * (the root, a project root, or a workspace of one), in a nested folder,
+   * or unknown (a committed dependency).
+   */
+  installFolder: (manifest: string) => NestedInstallFolder | "repository" | "unknown"
+  /** Files the hooks run, with their local imports. */
+  closure: (hooks: readonly InstallHook[]) => string[]
+}
+
+/**
+ * Say where a nested package.json's install hooks run. A package.json below
+ * the root that no workspace list names still runs its hooks: a README's
+ * `cd backend && npm install` does it, and fake coding assignments split
+ * `frontend/` and `backend/` with the payload in the backend's hook. So
+ * these findings keep their severity, and say the folder instead: a hook in
+ * `examples/demo/` reads differently from one in `backend/`.
+ *
+ * Findings on the manifest from its install scripts get "The hook runs on
+ * `npm install` in "backend/"." Findings in a file that only nested hooks
+ * run get which hook in which package.json runs it. Root and workspace hooks
+ * run on install of the repository and keep their text. Folder names are
+ * quoted with `quoteForDisplay`. Severity, rule ids and scoring don't change.
+ */
+function describeNestedInstallHooks(
+  findings: GitHubFinding[],
+  hooks: readonly InstallHook[],
+  context: NestedInstallHookContext
+): void {
+  const byManifest = new Map<string, InstallHook[]>()
+  for (const hook of hooks) {
+    const list = byManifest.get(hook.manifest)
+    if (list) list.push(hook)
+    else byManifest.set(hook.manifest, [hook])
+  }
+  const nested = new Map<string, NestedInstallFolder>()
+  const repositoryHooks: InstallHook[] = []
+  for (const [manifest, manifestHooks] of byManifest) {
+    const where = context.installFolder(manifest)
+    if (where === "repository") repositoryHooks.push(...manifestHooks.filter((hook) => hook.targets.length > 0))
+    else if (where !== "unknown") nested.set(manifest, where)
+  }
+  if (nested.size === 0) return
+
+  const installCommand = (where: NestedInstallFolder) =>
+    `\`${where.packageManager} install\` in ${quoteForDisplay(`${where.folder}/`)}`
+
+  // Files only nested hooks run, with the hooks that run them. A file a root
+  // or workspace hook also runs runs on install of the repository.
+  const runOnRepositoryInstall = new Set(repositoryHooks.length > 0 ? context.closure(repositoryHooks) : [])
+  const runBy = new Map<string, { manifest: string; hooks: string[]; where: NestedInstallFolder }>()
+  for (const [manifest, where] of nested) {
+    for (const hook of byManifest.get(manifest)!) {
+      if (hook.targets.length === 0) continue
+      for (const path of context.closure([hook])) {
+        if (runOnRepositoryInstall.has(path)) continue
+        const entry = runBy.get(path)
+        if (!entry) runBy.set(path, { manifest, hooks: [hook.hook], where })
+        else if (entry.manifest === manifest && !entry.hooks.includes(hook.hook)) entry.hooks.push(hook.hook)
+      }
+    }
+  }
+
+  for (const finding of findings) {
+    if (!finding.file || finding.type === "CODE_INTEGRITY_ISSUE") continue
+    const where = nested.get(finding.file)
+    if (where) {
+      const fromInstallScript =
+        finding.type === "POSTINSTALL_SCRIPT" ||
+        (finding.pattern !== undefined &&
+          (INSTALL_HOOK_SHAPE_RULES.has(finding.pattern) || context.installScriptRules.has(finding.pattern)))
+      if (!fromInstallScript) continue
+      finding.description = `${finding.description.trimEnd()} The hook runs on ${installCommand(where)}.`
+      if (finding.codeExplanation === LOCAL_SETUP_EXPLANATION) {
+        finding.codeExplanation =
+          `This script runs on ${installCommand(where)} (not on clone). It was read in full and does only local setup.`
+      }
+      continue
+    }
+    const runner = runBy.get(finding.file)
+    if (!runner) continue
+    const names = runner.hooks.map((name) => `\`${name}\``)
+    const scripts = names.length === 1 ? `${names[0]} script` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} scripts`
+    finding.description =
+      `${finding.description.trimEnd()} Run by the ${scripts} in ${quoteForDisplay(runner.manifest)} ` +
+      `on ${installCommand(runner.where)}.`
   }
 }
 
