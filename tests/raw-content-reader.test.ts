@@ -406,6 +406,50 @@ describe("scanGitHubRepo with rawContent: true", () => {
       )
     ).rejects.toThrow(/invalid commit SHA/i)
   })
+
+  it("falls back to Contents API on raw 429 with a token and reports contentSource 'mixed'", async () => {
+    let rawCalls = 0
+    global.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === "https://api.github.com/repos/acme/demo") {
+        return jsonResponse({ default_branch: "main", private: false, full_name: "acme/demo" })
+      }
+      if (url === "https://api.github.com/repos/acme/demo/commits/main") {
+        return jsonResponse({ sha: SHA })
+      }
+      if (url === `https://api.github.com/repos/acme/demo/git/trees/${SHA}?recursive=1`) {
+        return jsonResponse({
+          sha: SHA,
+          truncated: false,
+          tree: [
+            { path: "src/a.js", type: "blob", sha: "b1", size: 20, url: "" },
+            { path: "src/b.js", type: "blob", sha: "b2", size: 20, url: "" },
+          ],
+        })
+      }
+      if (url.includes("/activity") || url.includes("/commits?sha=")) {
+        return jsonResponse([])
+      }
+      if (url.startsWith("https://raw.githubusercontent.com/")) {
+        rawCalls++
+        if (rawCalls === 1) return bytesResponse("export const a = 1\n")
+        return new Response("Too Many Requests", { status: 429 })
+      }
+      if (url.includes("/contents/src/")) {
+        return jsonResponse({ content: btoa("export const b = 2\n") })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    const result = await scanGitHubRepo(
+      { owner: "acme", repo: "demo", branch: "", url: "https://github.com/acme/demo" },
+      { signatures: EMPTY_SIGS, rawContent: true, githubToken: "ghp_test" }
+    )
+
+    expect(result.scanSummary.complete).toBe(true)
+    expect(result.scanSummary.filesScanned).toBe(2)
+    expect(result.scanSummary.contentSource).toBe("mixed")
+  })
 })
 
 describe("scanGitHubUser recentRepos", () => {
