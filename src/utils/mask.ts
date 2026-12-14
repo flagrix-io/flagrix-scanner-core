@@ -52,8 +52,8 @@ function maskLine(line: string, inBlockComment: boolean): { text: string; inBloc
   // is `line` with that and earlier literals replaced by MASK_FILL.
   let maskStart = -1
   let maskEnd = -1
-  // Block-comment spans [start, end) already emitted on this line, in order,
-  // so `regexCanStartAfter` can skip back over `/* ... */` (e.g. `x = /* n */ /re/`).
+  // Block-comment spans [start, end) seen on this line, in order, so
+  // regexCanStartAfter can step back over `/* ... */`.
   const commentStarts: number[] = []
   const commentEnds: number[] = []
   // Literal searches that ran off the end of the line (see regexEnd).
@@ -88,11 +88,10 @@ function maskLine(line: string, inBlockComment: boolean): { text: string; inBloc
     }
 
     if (ch === "/" && line[i + 1] === "*") {
-      // `/*` starts a block comment, never a regex literal. Treating it as a
-      // regex would mask `/** ` up to the next `/` (such as a URL or regex in
-      // a JSDoc comment), erasing the `/*` comment marker for downstream rules,
-      // and leaving multi-line block comments untracked let the `/` of a
-      // closing `*/` open a bogus regex that masked real code on that line.
+      // `/*` opens a block comment, never a regex. Treating it as one blanked
+      // `/** ` through the next `/` in single-line JSDoc comments, erasing the
+      // comment marker. Tracking open comments across lines also keeps the `/`
+      // of a closing `*/` from opening a regex that blanks code after it.
       const close = line.indexOf("*/", i + 2)
       if (close === -1) {
         out.push(line.slice(i))

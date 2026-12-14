@@ -85,7 +85,7 @@ const CASE_SENSITIVE_RULE_IDS = new Set([
  * 'require', src)`) — as would any security tool, IOC list or tutorial.
  *
  * A rule belongs here only when a mention in prose proves nothing and the
- * real thing is always code: both of these match a construct a program has
+ * real thing is always code: each of these matches a construct a program has
  * to execute. Rules that exist to read comments (invisible Unicode, bidi
  * controls, hidden agent instructions, non-English comments) must never be
  * added — a payload parked in a comment is exactly what they are for.

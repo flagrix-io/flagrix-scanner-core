@@ -366,7 +366,7 @@ describe("rules about executable syntax ignore comments", () => {
       severity: "critical" as const,
     }
 
-    // Commented unclosed `fs.read(` above a line mentioning credentials must not flag
+    // A commented `fs.read(` above a line with "credentials" shouldn't match.
     expect(
       applyYaraRules(
         '// scanned from every `fs.read(` in it.\n{ type: "SSH/AWS Credentials Access" }',
@@ -375,7 +375,7 @@ describe("rules about executable syntax ignore comments", () => {
       )
     ).toHaveLength(0)
 
-    // Real calls after block comments, license banners, string `//` / `#`, or multi-line `*/` MUST flag
+    // Real calls after block comments, banners, `//`/`#` in strings, or `*/` still match.
     const bypassProbes = [
       `/* eslint-disable */ const k = fs.readFileSync(h + '/.ssh/id_rsa')`,
       `var s = ' //'; require('fs').readFileSync(h + '/.aws/credentials')`,
