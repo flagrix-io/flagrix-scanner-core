@@ -24,6 +24,7 @@ export type {
   SkippedFile,
   IncompleteReason,
   GitHubUserFeatures,
+  GitHubUserRepoSummary,
   GitHubUserScanResult,
   DocumentMetadata,
   StaticAnalysisResult,

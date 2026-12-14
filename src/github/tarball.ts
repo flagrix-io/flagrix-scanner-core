@@ -113,7 +113,7 @@ export async function readRepoTarball(
   let response: Response
   try {
     response = await fetchImpl(
-      `https://api.github.com/repos/${owner}/${repo}/tarball/${commitSha}`,
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tarball/${encodeURIComponent(commitSha)}`,
       { headers, redirect: "follow" }
     )
   } catch {
