@@ -64,6 +64,17 @@ describe("maskRegexLiterals", () => {
     expect(maskRegexLiterals(`return /a\\/b/g`)).toBe(`return ~~~~~~~`)
   })
 
+  it("does not treat a block comment as a regex literal", () => {
+    const jsdoc = "/** `/(?:mongodb|mongo)[+:\\/\\/]{0,6}[^@\\s]+:[^@\\s]+@/gi`. */"
+    expect(maskRegexLiterals(jsdoc)).toBe(jsdoc)
+
+    const inline = `/* see https://example.com */ const re = /coinhive/i`
+    const masked = maskRegexLiterals(inline)
+    expect(masked.startsWith("/* see https://example.com */")).toBe(true)
+    expect(masked).not.toContain("coinhive")
+    expect(masked.length).toBe(inline.length)
+  })
+
   it("reads a long line of slashes in linear time", () => {
     // Each `/` trimmed the whole line read so far, and each `/` in a line of
     // `/[` scanned to the end for its closing `/`: seconds on 0.13.0.

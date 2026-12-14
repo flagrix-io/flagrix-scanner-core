@@ -7084,7 +7084,7 @@ function detectSuspiciousFileAccess(
 
   const fileAccessPatterns = [
     // The text of the call up to its first `)`. As regexes, that run was
-    // scanned from every `fs.read(` in it.
+    // scanned from every `fs.read(...)` in it.
     { pattern: CREDENTIAL_FILE_READ, type: "SSH/AWS Credentials Access", severity: "critical" as const, ruleId: "FILE_ACCESS_CREDENTIALS" },
     { pattern: SYSTEM_FILE_READ, type: "System File Access", severity: "critical" as const, ruleId: "FILE_ACCESS_SYSTEM" },
     { pattern: BROWSER_DATA_READ, type: "Browser Data Access", severity: "critical" as const, ruleId: "FILE_ACCESS_BROWSER_DATA" },

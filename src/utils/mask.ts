@@ -64,6 +64,17 @@ function maskLine(line: string): string {
       break
     }
 
+    if (ch === "/" && line[i + 1] === "*") {
+      // `/*` starts a block comment, never a regex literal. Treating it as a
+      // regex would mask `/** ` up to the next `/` (such as a URL or regex in
+      // a JSDoc comment), erasing the `/*` comment marker for downstream rules.
+      const close = line.indexOf("*/", i + 2)
+      const end = close === -1 ? line.length : close + 2
+      out.push(line.slice(i, end))
+      i = end
+      continue
+    }
+
     if (ch === "/" && regexCanStartAfter(line, i, maskStart, maskEnd)) {
       dead ??= new Uint8Array(2 * (line.length + 1))
       const end = regexEnd(line, i, dead)

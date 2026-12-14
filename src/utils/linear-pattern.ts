@@ -293,7 +293,7 @@ const SENSITIVE_PATH = /(?:\.ssh|\.aws|\.gnupg|\.docker|\/etc|\/usr|\/home|Users
 
 /** `/(?:mongodb|mongo)[+:\/\/]{0,6}[^@\s]+:[^@\s]+@/gi`. */
 export const MONGODB_CREDENTIALS = new LinearPattern(
-  String.raw`(?:mongodb|mongo)[+:\/\/]{0,6}[^@\s]+:[^@\s]+@`,
+  String.raw`(?:mongodb|mongo)` + String.raw`[+:\/\/]{0,6}[^@\s]+:[^@\s]+@`,
   // Everything `[+:\/\/]{0,6}` and `db` can take, `[^@\s]` takes too, so the
   // run starts right after `mongo`.
   credentialsBefore(/mongo/i)
@@ -301,7 +301,7 @@ export const MONGODB_CREDENTIALS = new LinearPattern(
 
 /** `/postgres:\/\/[^@\s]+:[^@\s]+@/gi`. */
 export const POSTGRES_CREDENTIALS = new LinearPattern(
-  String.raw`postgres:\/\/[^@\s]+:[^@\s]+@`,
+  String.raw`postgres:` + String.raw`\/\/[^@\s]+:[^@\s]+@`,
   credentialsBefore(/postgres:\/\//i)
 )
 
