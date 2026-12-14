@@ -33,10 +33,18 @@ const REGEX_ALLOWED_AFTER_CHAR = new Set([..."=(:,[!&|?{};+*%^<>~"])
 const REGEX_ALLOWED_AFTER_WORD = new Set(["return", "case", "typeof", "in", "of", "do", "void", "delete"])
 
 export function maskRegexLiterals(content: string): string {
-  return content.split("\n").map(maskLine).join("\n")
+  const lines = content.split("\n")
+  let inBlockComment = false
+  const masked = new Array<string>(lines.length)
+  for (let idx = 0; idx < lines.length; idx++) {
+    const result = maskLine(lines[idx]!, inBlockComment)
+    masked[idx] = result.text
+    inBlockComment = result.inBlockComment
+  }
+  return masked.join("\n")
 }
 
-function maskLine(line: string): string {
+function maskLine(line: string, inBlockComment: boolean): { text: string; inBlockComment: boolean } {
   // Chunks, joined once: reading the end of a growing string flattens it,
   // and doing that at every `/` was quadratic in the length of the line.
   const out: string[] = []
@@ -44,9 +52,24 @@ function maskLine(line: string): string {
   // is `line` with that and earlier literals replaced by MASK_FILL.
   let maskStart = -1
   let maskEnd = -1
+  // Block-comment spans [start, end) seen on this line, in order, so
+  // regexCanStartAfter can step back over `/* ... */`.
+  const commentStarts: number[] = []
+  const commentEnds: number[] = []
   // Literal searches that ran off the end of the line (see regexEnd).
   let dead: Uint8Array | null = null
   let i = 0
+
+  if (inBlockComment) {
+    const close = line.indexOf("*/")
+    if (close === -1) return { text: line, inBlockComment: true }
+    const end = close + 2
+    out.push(line.slice(0, end))
+    commentStarts.push(0)
+    commentEnds.push(end)
+    i = end
+    inBlockComment = false
+  }
 
   while (i < line.length) {
     const ch = line[i]!
@@ -64,7 +87,26 @@ function maskLine(line: string): string {
       break
     }
 
-    if (ch === "/" && regexCanStartAfter(line, i, maskStart, maskEnd)) {
+    if (ch === "/" && line[i + 1] === "*") {
+      // `/*` opens a block comment, never a regex. Treating it as one blanked
+      // `/** ` through the next `/` in single-line JSDoc comments, erasing the
+      // comment marker. Tracking open comments across lines also keeps the `/`
+      // of a closing `*/` from opening a regex that blanks code after it.
+      const close = line.indexOf("*/", i + 2)
+      if (close === -1) {
+        out.push(line.slice(i))
+        inBlockComment = true
+        break
+      }
+      const end = close + 2
+      out.push(line.slice(i, end))
+      commentStarts.push(i)
+      commentEnds.push(end)
+      i = end
+      continue
+    }
+
+    if (ch === "/" && regexCanStartAfter(line, i, maskStart, maskEnd, commentStarts, commentEnds)) {
       dead ??= new Uint8Array(2 * (line.length + 1))
       const end = regexEnd(line, i, dead)
       if (end !== -1) {
@@ -80,22 +122,38 @@ function maskLine(line: string): string {
     i++
   }
 
-  return out.join("")
+  return { text: out.join(""), inBlockComment }
 }
 
 const TRIMMED = /\s/
 
 /**
  * A `/` at `at` starts a regex literal only in expression position (not
- * division): what is before it in the output, spaces trimmed, is empty or
- * ends in an operator or keyword. The output is `line` with masked literals
- * as MASK_FILL; only the last one can be reached walking back, because
- * MASK_FILL is neither a space nor a word character.
+ * division): what is before it in the output, spaces and inline block comments
+ * trimmed, is empty or ends in an operator or keyword. The output is `line`
+ * with masked literals as MASK_FILL; only the last one can be reached walking
+ * back, because MASK_FILL is neither a space nor a word character.
  */
-function regexCanStartAfter(line: string, at: number, maskStart: number, maskEnd: number): boolean {
+function regexCanStartAfter(
+  line: string,
+  at: number,
+  maskStart: number,
+  maskEnd: number,
+  commentStarts: readonly number[],
+  commentEnds: readonly number[]
+): boolean {
   const charAt = (k: number) => (k >= maskStart && k < maskEnd ? MASK_FILL : line[k]!)
   let end = at
-  while (end > 0 && TRIMMED.test(charAt(end - 1))) end--
+  let ci = commentEnds.length - 1
+  while (true) {
+    while (end > 0 && TRIMMED.test(charAt(end - 1))) end--
+    if (ci >= 0 && commentEnds[ci] === end) {
+      end = commentStarts[ci]!
+      ci--
+      continue
+    }
+    break
+  }
   if (end === 0) return true
   if (REGEX_ALLOWED_AFTER_CHAR.has(charAt(end - 1))) return true
   // What `/[A-Za-z_$][A-Za-z0-9_$]*$/` matches before the spaces.

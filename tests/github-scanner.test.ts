@@ -347,6 +347,55 @@ describe("rules about executable syntax ignore comments", () => {
     const content = "curl https://example.com/x | sh\ncryptonight_hash() { :; }"
     expect(applyYaraRules(content, [miner], "scripts/install.sh")).toHaveLength(1)
   })
+
+  it("ignores commented fs.read( mentions for FILE_ACCESS_* while catching inline-comment and string bypasses", () => {
+    const credRule = {
+      id: "FILE_ACCESS_CREDENTIALS",
+      name: "SSH/AWS Credentials File Access",
+      pattern: "(?:fs\\.read|readFileSync|readFile)\\s*\\([^)]*(?:\\.ssh|\\.aws|\\.gnupg|\\.docker|id_rsa|credentials)",
+      description: "Reads credential files",
+      tags: ["file-access"],
+      severity: "critical" as const,
+    }
+    const sysRule = {
+      id: "FILE_ACCESS_SYSTEM",
+      name: "System File Access",
+      pattern: "(?:fs\\.read|readFileSync|readFile)\\s*\\([^)]*(?:etc\\/passwd|etc\\/shadow|\\.bash_history|\\.zsh_history)",
+      description: "Reads system files",
+      tags: ["file-access"],
+      severity: "critical" as const,
+    }
+
+    // A commented `fs.read(` above a line with "credentials" shouldn't match.
+    expect(
+      applyYaraRules(
+        '// scanned from every `fs.read(` in it.\n{ type: "SSH/AWS Credentials Access" }',
+        [credRule],
+        "src/scanner.ts"
+      )
+    ).toHaveLength(0)
+
+    // Real calls after block comments, banners, `//`/`#` in strings, or `*/` still match.
+    const bypassProbes = [
+      `/* eslint-disable */ const k = fs.readFileSync(h + '/.ssh/id_rsa')`,
+      `var s = ' //'; require('fs').readFileSync(h + '/.aws/credentials')`,
+      `$(' #x'); fs.readFileSync(h + '/.aws/credentials')`,
+      `const s = ' //'; fs.readFile(\n  h + '/.ssh/id_rsa'\n)`,
+      `/*\n */ require('fs').readFileSync(h + '/.ssh/id_rsa')`,
+      `// fs.read(\nfs.readFileSync(h + '/.ssh/id_rsa')`,
+    ]
+    for (const probe of bypassProbes) {
+      expect(applyYaraRules(probe, [credRule], "src/app.js"), probe).toHaveLength(1)
+    }
+
+    expect(
+      applyYaraRules(
+        `/*! pkg v1 | MIT */!function(){require('fs').readFileSync('/etc/passwd')}()`,
+        [sysRule],
+        "dist/bundle.js"
+      )
+    ).toHaveLength(1)
+  })
 })
 
 describe("placeholder secret classification", () => {
