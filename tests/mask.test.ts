@@ -75,12 +75,47 @@ describe("maskRegexLiterals", () => {
     expect(masked.length).toBe(inline.length)
   })
 
+  it("masks regex literals that directly follow an inline block comment", () => {
+    const assign = `const x = /* note */ /coinhive/i`
+    const maskedAssign = maskRegexLiterals(assign)
+    expect(maskedAssign.startsWith("const x = /* note */ ")).toBe(true)
+    expect(maskedAssign).not.toContain("coinhive")
+    expect(maskedAssign.length).toBe(assign.length)
+
+    const ret = `return /* a */ /* b */ /stratum\\+tcp/i`
+    const maskedRet = maskRegexLiterals(ret)
+    expect(maskedRet.startsWith("return /* a */ /* b */ ")).toBe(true)
+    expect(maskedRet).not.toContain("stratum")
+    expect(maskedRet.length).toBe(ret.length)
+
+    const div = `const ratio = total /* comment */ / count`
+    expect(maskRegexLiterals(div)).toBe(div)
+  })
+
+  it("tracks multi-line block comments so closing */ cannot hide code on that line", () => {
+    const bypass = "/*\n */ require('fs').readFileSync(h+'/.ssh/id_rsa')"
+    expect(maskRegexLiterals(bypass)).toBe(bypass)
+
+    const jsdoc = [
+      "/**",
+      " * Matches /secret/ pattern",
+      " */",
+      "const re = /coinhive/i",
+    ].join("\n")
+    const masked = maskRegexLiterals(jsdoc)
+    const lines = masked.split("\n")
+    expect(lines.slice(0, 3)).toEqual(["/**", " * Matches /secret/ pattern", " */"])
+    expect(lines[3]).not.toContain("coinhive")
+    expect(masked.length).toBe(jsdoc.length)
+  })
+
   it("reads a long line of slashes in linear time", () => {
     // Each `/` trimmed the whole line read so far, and each `/` in a line of
     // `/[` scanned to the end for its closing `/`: seconds on 0.13.0.
     const start = Date.now()
     expect(maskRegexLiterals("/[".repeat(40_000))).toHaveLength(80_000)
     expect(maskRegexLiterals("/*a".repeat(100_000))).toHaveLength(300_000)
+    expect(maskRegexLiterals("/*a*/ ".repeat(50_000) + "/x")).toHaveLength(300_002)
     expect(Date.now() - start).toBeLessThan(1000)
   }, 60_000)
 })

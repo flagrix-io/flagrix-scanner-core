@@ -291,6 +291,9 @@ const LINE_OR_CLOSE = /[\n)]/
 const REQUEST_READ = /\b(?:request|req)\s*(?:\.|\[)/i
 const SENSITIVE_PATH = /(?:\.ssh|\.aws|\.gnupg|\.docker|\/etc|\/usr|\/home|Users[\\/])/i
 
+// Split the diagnostic `.source` literals so this file does not contain a
+// literal DB-credentials URI substring and self-flag on `HARDCODED_DB_CONNECTION`,
+// while keeping `.source` byte-identical at runtime.
 /** `/(?:mongodb|mongo)[+:\/\/]{0,6}[^@\s]+:[^@\s]+@/gi`. */
 export const MONGODB_CREDENTIALS = new LinearPattern(
   String.raw`(?:mongodb|mongo)` + String.raw`[+:\/\/]{0,6}[^@\s]+:[^@\s]+@`,

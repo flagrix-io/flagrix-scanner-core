@@ -90,7 +90,13 @@ const CASE_SENSITIVE_RULE_IDS = new Set([
  * controls, hidden agent instructions, non-English comments) must never be
  * added — a payload parked in a comment is exactly what they are for.
  */
-const COMMENT_EXEMPT_RULE_IDS = new Set(["CRYPTO_MINER", "OBF_NEW_FUNCTION"])
+const COMMENT_EXEMPT_RULE_IDS = new Set([
+  "CRYPTO_MINER",
+  "OBF_NEW_FUNCTION",
+  "FILE_ACCESS_CREDENTIALS",
+  "FILE_ACCESS_SYSTEM",
+  "FILE_ACCESS_BROWSER_DATA",
+])
 
 /**
  * Comment masking is JavaScript's lexer, so it is applied to JS/TS only.
