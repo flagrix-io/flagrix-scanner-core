@@ -38,6 +38,7 @@ import {
 
 interface GitHubTreeItem {
   path: string
+  mode?: string
   type: "blob" | "tree"
   sha: string
   size?: number
@@ -50,8 +51,20 @@ interface GitHubTreeResponse {
   truncated: boolean
 }
 
-function encodeGitHubPath(path: string): string {
-  return path.split("/").map(encodeURIComponent).join("/")
+const VALID_COMMIT_SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+/**
+ * URL-encode each path segment and reject empty or dot segments (`.`, `..`)
+ * so a crafted path cannot climb outside `/{owner}/{repo}/{sha}/`.
+ */
+function encodeGitHubPath(path: string): string | null {
+  const segments = path.split("/")
+  const encoded: string[] = []
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null
+    encoded.push(encodeURIComponent(seg))
+  }
+  return encoded.join("/")
 }
 
 export async function scanGitHubRepo(
@@ -60,19 +73,28 @@ export async function scanGitHubRepo(
 ): Promise<GitHubScanResult> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github.v3+json",
-    "User-Agent": "Flagrix-Extension",
+  }
+  // In browsers/workers, User-Agent triggers an extra CORS preflight per URL
+  // on Firefox while Chrome strips it; keep it only in non-browser runtimes.
+  if (typeof self === "undefined") {
+    headers["User-Agent"] = "Flagrix-Extension"
   }
 
   if (options.githubToken) {
     headers["Authorization"] = `Bearer ${options.githubToken}`
   }
 
-  const encodedOwner = encodeURIComponent(repo.owner)
-  const encodedRepo = encodeURIComponent(repo.repo)
+  let canonicalOwner = repo.owner
+  let canonicalRepo = repo.repo
+  let encodedOwner = encodeURIComponent(canonicalOwner)
+  let encodedRepo = encodeURIComponent(canonicalRepo)
 
   let branch = repo.branch
   let repoIsPrivate: boolean | undefined
-  if (!branch) {
+  // Fetch repo metadata when the default branch is unknown, or when using
+  // rawContent with a token so `private` and canonical `full_name` are known
+  // upfront (1 authenticated call out of 5,000/hr) instead of guessing on 404.
+  if (!branch || (options.rawContent && options.githubToken)) {
     const repoResponse = await fetch(
       `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`,
       { headers }
@@ -84,9 +106,22 @@ export async function scanGitHubRepo(
       throw await githubApiError(repoResponse)
     }
     const repoData = await repoResponse.json()
-    branch = repoData.default_branch || "main"
+    if (!branch) {
+      branch = repoData.default_branch || "main"
+    }
     if (typeof repoData.private === "boolean") {
       repoIsPrivate = repoData.private
+    }
+    // Follow renamed/transferred repos so raw.githubusercontent.com reads the
+    // canonical owner/repo path.
+    if (typeof repoData.full_name === "string") {
+      const parts = repoData.full_name.split("/")
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        canonicalOwner = parts[0]
+        canonicalRepo = parts[1]
+        encodedOwner = encodeURIComponent(canonicalOwner)
+        encodedRepo = encodeURIComponent(canonicalRepo)
+      }
     }
   }
 
@@ -104,7 +139,11 @@ export async function scanGitHubRepo(
   if (!commitResponse.ok) {
     throw await githubApiError(commitResponse)
   }
-  const commitSha: string = (await commitResponse.json()).sha
+  const commitBody = (await commitResponse.json()) as { sha?: unknown }
+  const commitSha = typeof commitBody?.sha === "string" ? commitBody.sha : ""
+  if (!VALID_COMMIT_SHA_RE.test(commitSha)) {
+    throw new Error("GitHub API returned an invalid commit SHA.")
+  }
 
   const treeUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/git/trees/${commitSha}?recursive=1`
   const treeResponse = await fetch(treeUrl, { headers })
@@ -117,18 +156,22 @@ export async function scanGitHubRepo(
   }
 
   const tree: GitHubTreeResponse = await treeResponse.json()
-  const entries: FileTreeEntry[] = tree.tree.map((item) => ({
-    path: item.path,
-    size: item.size,
-    type: item.type,
-  }))
+  const symlinkPaths = new Set<string>()
+  const entries: FileTreeEntry[] = tree.tree.map((item) => {
+    if (item.mode === "120000") symlinkPaths.add(item.path)
+    return {
+      path: item.path,
+      size: item.size,
+      type: item.type,
+    }
+  })
 
   // History signals need only the branch and commit, both known already,
   // so start their two requests now and collect them after the files are
   // read instead of paying for them at the end. Failure yields no signal
   // (it never rejects), so nothing here can fail the scan.
   const historySignals = fetchHistorySignals(
-    `${repo.owner}/${repo.repo}`,
+    `${encodedOwner}/${encodedRepo}`,
     branch,
     commitSha,
     headers
@@ -178,8 +221,8 @@ export async function scanGitHubRepo(
           .map((item) => item.path)
       )
       const read = await readRepoTarball(
-        repo.owner,
-        repo.repo,
+        canonicalOwner,
+        canonicalRepo,
         commitSha,
         wanted,
         headers,
@@ -200,6 +243,8 @@ export async function scanGitHubRepo(
   // letting in-flight ones finish.
   let apiRateLimited = false
   let rawRateLimited = false
+  let readViaRaw = false
+  let readViaApi = false
   // Private repos cannot be fetched from raw.githubusercontent.com in a
   // browser (GitHub rejects CORS preflight with Authorization on that host),
   // so authenticated private repos read through the Contents API directly.
@@ -213,31 +258,59 @@ export async function scanGitHubRepo(
     }
 
     const encodedPath = encodeGitHubPath(entry.path)
+    if (!encodedPath) return { state: "failed" }
 
     if (!useApiContents) {
       if (rawRateLimited) return { state: "rate-limited" }
 
       // No custom headers: keeps this a CORS-simple GET on raw.githubusercontent.com
-      // (zero preflight, zero REST API rate-limit usage).
+      // (zero preflight, zero REST API rate-limit usage). Note that raw sends no
+      // Access-Control-Expose-Headers, so browsers cannot inspect Retry-After on 403;
+      // the explicit 429 check handles standard throttling.
       const rawUrl = `https://raw.githubusercontent.com/${encodedOwner}/${encodedRepo}/${commitSha}/${encodedPath}`
-      const rawResponse = await fetch(rawUrl)
-
-      if (rawResponse.ok) {
-        const bytes = new Uint8Array(await rawResponse.arrayBuffer())
-        return { state: "read", content: bytes }
+      let rawResponse: Response | null = null
+      try {
+        rawResponse = await fetch(rawUrl)
+      } catch {
+        // Network/CORS/CSP/proxy block on raw.githubusercontent.com: switch to
+        // the Contents API circuit-breaker so queued files don't keep failing
+        // against an unreachable host.
+        useApiContents = true
       }
 
-      // When a branch was supplied explicitly, `/repos/{owner}/{repo}` was
-      // skipped so `repoIsPrivate` is unknown. A 404 from raw while carrying a
-      // token usually means a private repo — flip to the Contents API and
-      // retry this file immediately.
-      if (rawResponse.status === 404 && options.githubToken && repoIsPrivate !== false) {
-        useApiContents = true
-      } else if (rawResponse.status === 429 || isRateLimitResponse(rawResponse)) {
-        rawRateLimited = true
-        return { state: "rate-limited" }
-      } else {
-        return { state: "failed" }
+      if (rawResponse) {
+        if (rawResponse.ok) {
+          readViaRaw = true
+          const bytes = new Uint8Array(await rawResponse.arrayBuffer())
+          return { state: "read", content: bytes }
+        }
+
+        await rawResponse.body?.cancel().catch(() => {})
+
+        // Broken or directory symlinks (mode 120000) can 404 on raw while
+        // Contents API returns an empty symlink object; treat as empty read
+        // so public repos with symlinks don't become incomplete.
+        if (rawResponse.status === 404 && symlinkPaths.has(entry.path)) {
+          readViaRaw = true
+          return { state: "read", content: "" }
+        }
+
+        // If `repoIsPrivate` was not reported (e.g. partial API mock or skipped
+        // metadata) and a token is available, a 404 from raw likely indicates a
+        // private repo — flip to the Contents API and retry immediately.
+        if (rawResponse.status === 404 && options.githubToken && repoIsPrivate !== false) {
+          useApiContents = true
+        } else if (rawResponse.status === 429 || isRateLimitResponse(rawResponse)) {
+          if (options.githubToken) {
+            // Fall back to the 5,000 req/hr authenticated Contents API.
+            useApiContents = true
+          } else {
+            rawRateLimited = true
+            return { state: "rate-limited" }
+          }
+        } else {
+          return { state: "failed" }
+        }
       }
     }
 
@@ -247,6 +320,7 @@ export async function scanGitHubRepo(
     const contentResponse = await fetch(contentUrl, { headers })
 
     if (!contentResponse.ok) {
+      await contentResponse.body?.cancel().catch(() => {})
       if (isRateLimitResponse(contentResponse)) {
         apiRateLimited = true
         return { state: "rate-limited" }
@@ -254,6 +328,7 @@ export async function scanGitHubRepo(
       return { state: "failed" }
     }
 
+    readViaApi = true
     const fileData = await contentResponse.json()
     // atob() yields one Latin-1 char per byte. Decode text as UTF-8 so
     // non-ASCII detectors (invisible-Unicode payloads, bidi controls,
@@ -277,13 +352,26 @@ export async function scanGitHubRepo(
     commitSha,
     source: {
       kind: "github",
-      label: `${repo.owner}/${repo.repo}`,
+      label: `${canonicalOwner}/${canonicalRepo}`,
       location: repo.url,
       ref: branch,
     },
     preSkippedOverLimit: readMode === "tarball" ? overBudgetFonts : undefined,
     extraFindings: historySignals,
   })
+
+  const contentSource: "raw" | "contents-api" | "mixed" | undefined =
+    readMode === "tarball"
+      ? undefined
+      : readViaRaw && readViaApi
+        ? "mixed"
+        : readViaRaw
+          ? "raw"
+          : readViaApi
+            ? "contents-api"
+            : options.rawContent && !useApiContents
+              ? "raw"
+              : "contents-api"
 
   const { source: _source, scanSummary, ...rest } = treeResult
   return {
@@ -293,6 +381,7 @@ export async function scanGitHubRepo(
     scanSummary: {
       ...scanSummary,
       readMode,
+      ...(contentSource ? { contentSource } : {}),
     },
   }
 }

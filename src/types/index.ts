@@ -332,6 +332,12 @@ export interface GitHubScanResult extends RiskAssessment {
      */
     readMode: "tarball" | "per-file"
     /**
+     * When `readMode` is `"per-file"`, records where file bodies actually came
+     * from: `"raw"` (`raw.githubusercontent.com`), `"contents-api"` (GitHub
+     * Contents API), or `"mixed"` (switched mid-scan on fallback).
+     */
+    contentSource?: "raw" | "contents-api" | "mixed"
+    /**
      * Why the tarball read was not used, when the caller asked for one.
      * Absent on a `"tarball"` read and when the caller never asked.
      */
@@ -360,7 +366,7 @@ export interface GitHubScanResult extends RiskAssessment {
 export interface GitHubUserRepoSummary {
   name: string
   fullName: string
-  defaultBranch: string
+  defaultBranch: string | null
   pushedAt: string | null
   stargazersCount: number
   htmlUrl: string

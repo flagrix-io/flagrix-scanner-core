@@ -34,11 +34,12 @@ interface GitHubAPIUser {
 interface GitHubAPIRepo {
   name?: string
   full_name?: string
-  default_branch?: string
+  default_branch?: string | null
   pushed_at?: string | null
   html_url?: string
   language?: string | null
   description?: string | null
+  private?: boolean
   stargazers_count: number
   fork: boolean
 }
@@ -61,9 +62,13 @@ async function fetchUserFeatures(
   username: string,
   githubToken?: string
 ): Promise<GitHubUserFeatures> {
-  const headers: HeadersInit = {
+  const headers: Record<string, string> = {
     Accept: "application/vnd.github.v3+json",
-    "User-Agent": "Flagrix-Extension",
+  }
+  // In browsers/workers, User-Agent triggers an extra CORS preflight per URL
+  // on Firefox while Chrome strips it; keep it only in non-browser runtimes.
+  if (typeof self === "undefined") {
+    headers["User-Agent"] = "Flagrix-Extension"
   }
 
   if (githubToken) {
@@ -108,18 +113,26 @@ async function fetchUserFeatures(
   const repoStarRatio = ownedRepos.length === 0 ? 0 : totalStars / ownedRepos.length
 
   const recentRepos: GitHubUserRepoSummary[] = ownedRepos
-    .filter((r): r is GitHubAPIRepo & { name: string } => typeof r.name === "string" && r.name.length > 0)
+    .filter(
+      (r): r is GitHubAPIRepo & { name: string } =>
+        r.private !== true && typeof r.name === "string" && r.name.length > 0
+    )
     .slice(0, MAX_RECENT_REPOS)
-    .map((r) => ({
-      name: r.name,
-      fullName: r.full_name || `${user.login}/${r.name}`,
-      defaultBranch: r.default_branch || "",
-      pushedAt: r.pushed_at ?? null,
-      stargazersCount: r.stargazers_count ?? 0,
-      htmlUrl: r.html_url || `https://github.com/${encodeURIComponent(user.login)}/${encodeURIComponent(r.name)}`,
-      language: r.language ?? null,
-      description: r.description ?? null,
-    }))
+    .map((r) => {
+      const encodedLogin = encodeURIComponent(user.login)
+      const encodedName = encodeURIComponent(r.name)
+      return {
+        name: r.name,
+        fullName: r.full_name || `${user.login}/${r.name}`,
+        defaultBranch: r.default_branch ?? null,
+        pushedAt: r.pushed_at ?? null,
+        stargazersCount: r.stargazers_count ?? 0,
+        // Build the canonical GitHub URL directly rather than trusting raw API html_url.
+        htmlUrl: `https://github.com/${encodedLogin}/${encodedName}`,
+        language: r.language ?? null,
+        description: r.description ?? null,
+      }
+    })
 
   const recentEvents = events.filter(
     (e) => (now - new Date(e.created_at).getTime()) / 86400000 <= 90
@@ -144,7 +157,7 @@ async function fetchUserFeatures(
     hasBio: !!user.bio,
     recentEventCount: recentEvents.length,
     veryRecentEventCount: veryRecentEvents.length,
-    profileUrl: `https://github.com/${username}`,
+    profileUrl: `https://github.com/${encodeURIComponent(user.login || username)}`,
     scannedAt: new Date().toISOString(),
     ...(recentRepos.length > 0 ? { recentRepos } : {}),
   }
