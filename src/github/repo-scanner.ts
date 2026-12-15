@@ -89,11 +89,11 @@ export async function scanGitHubRepo(
     headers["Authorization"] = `Bearer ${token}`
   }
 
-  // GitHub answers 401 even for public repos when the Authorization header
-  // carries an expired or revoked token. Drop the header and retry anonymously
-  // so public repos still scan while within unauthenticated limits; keep the
-  // 401 error so private repos or exhausted unauthenticated quotas report the
-  // expired token rather than asking the user to add one.
+  // GitHub returns 401 even for public repos when Authorization holds an
+  // expired or revoked token. Drop the header and retry without it so public
+  // repos still scan while within anonymous limits; keep the 401 error so
+  // private repos or a spent anonymous quota still report the bad token
+  // instead of telling the user to add one.
   async function fetchGitHubApi(url: string): Promise<{ response: Response; retriedUnauth: boolean }> {
     const reqHeaders = { ...headers }
     const response = await fetch(url, { headers: reqHeaders })
@@ -109,6 +109,10 @@ export async function scanGitHubRepo(
 
   async function throwApiFailure(response: Response, retriedUnauth: boolean): Promise<never> {
     if (response.status === 404) {
+      await response.body?.cancel().catch(() => {})
+      if (tokenRejected && repoIsPrivate === false) {
+        throw new Error("Branch or commit not found (404).")
+      }
       if (retriedUnauth && tokenRejectedError) throw tokenRejectedError
       throw githubNotFoundError(hasValidToken)
     }

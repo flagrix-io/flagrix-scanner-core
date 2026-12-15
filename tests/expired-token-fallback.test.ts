@@ -179,6 +179,24 @@ describe("expired GitHub token fallback to unauthenticated public scans", () => 
     ).rejects.toThrow(/invalid or expired.*401/i)
   })
 
+  it("reports branch/commit not found (404) rather than private repo when a public repo's branch is missing after 401 fallback", async () => {
+    global.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (hasAuth(init)) return jsonResponse({ message: "Bad credentials" }, 401)
+      if (url === "https://api.github.com/repos/acme/public-repo") {
+        return jsonResponse({ default_branch: "main", private: false, full_name: "acme/public-repo" })
+      }
+      return jsonResponse({ message: "Not Found" }, 404)
+    }) as unknown as typeof fetch
+
+    await expect(
+      scanGitHubRepo(
+        { owner: "acme", repo: "public-repo", branch: "deleted-branch", url: "https://github.com/acme/public-repo" },
+        { signatures: EMPTY_SIGS, githubToken: "ghp_expired_token", rawContent: true }
+      )
+    ).rejects.toThrow(/branch or commit not found.*404/i)
+  })
+
   it("reports the 401 expired-token error when unauthenticated fallback hits the rate limit", async () => {
     global.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (hasAuth(init)) return jsonResponse({ message: "Bad credentials" }, 401)
