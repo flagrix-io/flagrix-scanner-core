@@ -80,8 +80,43 @@ export async function scanGitHubRepo(
     headers["User-Agent"] = "Flagrix-Extension"
   }
 
-  if (options.githubToken) {
-    headers["Authorization"] = `Bearer ${options.githubToken}`
+  const token = options.githubToken?.trim()
+  let hasValidToken = Boolean(token)
+  let tokenRejected = false
+  let tokenRejectedError: Error | null = null
+
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`
+  }
+
+  // GitHub answers 401 even for public repos when the Authorization header
+  // carries an expired or revoked token. Drop the header and retry anonymously
+  // so public repos still scan while within unauthenticated limits; keep the
+  // 401 error so private repos or exhausted unauthenticated quotas report the
+  // expired token rather than asking the user to add one.
+  async function fetchGitHubApi(url: string): Promise<{ response: Response; retriedUnauth: boolean }> {
+    const reqHeaders = { ...headers }
+    const response = await fetch(url, { headers: reqHeaders })
+    if (response.status === 401 && "Authorization" in reqHeaders) {
+      tokenRejectedError ??= await githubApiError(response)
+      hasValidToken = false
+      tokenRejected = true
+      delete headers["Authorization"]
+      return { response: await fetch(url, { headers: { ...headers } }), retriedUnauth: true }
+    }
+    return { response, retriedUnauth: false }
+  }
+
+  async function throwApiFailure(response: Response, retriedUnauth: boolean): Promise<never> {
+    if (response.status === 404) {
+      if (retriedUnauth && tokenRejectedError) throw tokenRejectedError
+      throw githubNotFoundError(hasValidToken)
+    }
+    if (tokenRejected && tokenRejectedError && isRateLimitResponse(response)) {
+      await response.body?.cancel().catch(() => {})
+      throw tokenRejectedError
+    }
+    throw await githubApiError(response)
   }
 
   let canonicalOwner = repo.owner
@@ -94,16 +129,12 @@ export async function scanGitHubRepo(
   // Fetch repo metadata when the default branch is unknown, or when using
   // rawContent with a token so `private` and canonical `full_name` are known
   // upfront (1 authenticated call out of 5,000/hr) instead of guessing on 404.
-  if (!branch || (options.rawContent && options.githubToken)) {
-    const repoResponse = await fetch(
-      `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`,
-      { headers }
+  if (!branch || (options.rawContent && hasValidToken)) {
+    const { response: repoResponse, retriedUnauth } = await fetchGitHubApi(
+      `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`
     )
-    if (repoResponse.status === 404) {
-      throw githubNotFoundError(Boolean(options.githubToken))
-    }
     if (!repoResponse.ok) {
-      throw await githubApiError(repoResponse)
+      await throwApiFailure(repoResponse, retriedUnauth)
     }
     const repoData = await repoResponse.json()
     if (!branch) {
@@ -129,15 +160,11 @@ export async function scanGitHubRepo(
   // and every file — is one immutable snapshot. Without this, the repo can
   // change between requests (or between scan and clone) while the verdict
   // silently keeps referring to content nobody can see anymore (TOCTOU).
-  const commitResponse = await fetch(
-    `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/commits/${encodeURIComponent(branch)}`,
-    { headers }
+  const { response: commitResponse, retriedUnauth: commitRetriedUnauth } = await fetchGitHubApi(
+    `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/commits/${encodeURIComponent(branch)}`
   )
-  if (commitResponse.status === 404) {
-    throw githubNotFoundError(Boolean(options.githubToken))
-  }
   if (!commitResponse.ok) {
-    throw await githubApiError(commitResponse)
+    await throwApiFailure(commitResponse, commitRetriedUnauth)
   }
   const commitBody = (await commitResponse.json()) as { sha?: unknown }
   const commitSha = typeof commitBody?.sha === "string" ? commitBody.sha : ""
@@ -146,13 +173,10 @@ export async function scanGitHubRepo(
   }
 
   const treeUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/git/trees/${commitSha}?recursive=1`
-  const treeResponse = await fetch(treeUrl, { headers })
+  const { response: treeResponse, retriedUnauth: treeRetriedUnauth } = await fetchGitHubApi(treeUrl)
 
-  if (treeResponse.status === 404) {
-    throw githubNotFoundError(Boolean(options.githubToken))
-  }
   if (!treeResponse.ok) {
-    throw await githubApiError(treeResponse)
+    await throwApiFailure(treeResponse, treeRetriedUnauth)
   }
 
   const tree: GitHubTreeResponse = await treeResponse.json()
@@ -174,7 +198,7 @@ export async function scanGitHubRepo(
     `${encodedOwner}/${encodedRepo}`,
     branch,
     commitSha,
-    headers
+    { ...headers }
   )
 
   // Reading the repo as one tarball is opt-in: in the extension it needs an
@@ -220,13 +244,25 @@ export async function scanGitHubRepo(
         [...candidate.configs, ...candidate.fonts, ...candidate.sources, ...candidate.hookNamed]
           .map((item) => item.path)
       )
+      const tarballFetch: typeof fetch = async (input, init) => {
+        const reqHeaders = { ...headers }
+        const res = await fetch(input, { ...init, headers: reqHeaders })
+        if (res.status === 401 && "Authorization" in reqHeaders) {
+          await res.body?.cancel().catch(() => {})
+          hasValidToken = false
+          tokenRejected = true
+          delete headers["Authorization"]
+          return fetch(input, { ...init, headers: { ...headers } })
+        }
+        return res
+      }
       const read = await readRepoTarball(
         canonicalOwner,
         canonicalRepo,
         commitSha,
         wanted,
-        headers,
-        fetch,
+        { ...headers },
+        tarballFetch,
         keepFromArchive
       )
       if (read.ok) {
@@ -248,7 +284,7 @@ export async function scanGitHubRepo(
   // Private repos cannot be fetched from raw.githubusercontent.com in a
   // browser (GitHub rejects CORS preflight with Authorization on that host),
   // so authenticated private repos read through the Contents API directly.
-  let useApiContents = !options.rawContent || (Boolean(options.githubToken) && repoIsPrivate === true)
+  let useApiContents = !options.rawContent || (hasValidToken && repoIsPrivate === true)
 
   const readFile: FileTreeReader = async (entry) => {
     const fromTarball = tarballFiles?.get(entry.path)
@@ -296,12 +332,12 @@ export async function scanGitHubRepo(
         }
 
         // If `repoIsPrivate` was not reported (e.g. partial API mock or skipped
-        // metadata) and a token is available, a 404 from raw likely indicates a
-        // private repo — flip to the Contents API and retry immediately.
-        if (rawResponse.status === 404 && options.githubToken && repoIsPrivate !== false) {
+        // metadata) and a valid token is available, a 404 from raw likely
+        // indicates a private repo — flip to the Contents API and retry immediately.
+        if (rawResponse.status === 404 && hasValidToken && repoIsPrivate !== false) {
           useApiContents = true
         } else if (rawResponse.status === 429 || isRateLimitResponse(rawResponse)) {
-          if (options.githubToken) {
+          if (hasValidToken) {
             // Fall back to the 5,000 req/hr authenticated Contents API.
             useApiContents = true
           } else {
@@ -317,7 +353,15 @@ export async function scanGitHubRepo(
     if (apiRateLimited) return { state: "rate-limited" }
 
     const contentUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/contents/${encodedPath}?ref=${commitSha}`
-    const contentResponse = await fetch(contentUrl, { headers })
+    const reqHeaders = { ...headers }
+    let contentResponse = await fetch(contentUrl, { headers: reqHeaders })
+    if (contentResponse.status === 401 && "Authorization" in reqHeaders) {
+      await contentResponse.body?.cancel().catch(() => {})
+      hasValidToken = false
+      tokenRejected = true
+      delete headers["Authorization"]
+      contentResponse = await fetch(contentUrl, { headers: { ...headers } })
+    }
 
     if (!contentResponse.ok) {
       await contentResponse.body?.cancel().catch(() => {})
@@ -378,6 +422,7 @@ export async function scanGitHubRepo(
     ...rest,
     repo,
     commitSha,
+    ...(tokenRejected ? { tokenRejected: true } : {}),
     scanSummary: {
       ...scanSummary,
       readMode,

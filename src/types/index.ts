@@ -359,6 +359,11 @@ export interface GitHubScanResult extends RiskAssessment {
   findings: GitHubFinding[]
   safeToClone: boolean
   scannedAt: Date
+  /**
+   * True when a GitHub token was supplied, GitHub rejected it with 401, and
+   * the scan succeeded by retrying unauthenticated against the public repo.
+   */
+  tokenRejected?: boolean
 }
 
 // ─── GitHub user ─────────────────────────────────────────────────────────────
@@ -410,6 +415,11 @@ export interface GitHubUserScanResult {
   scannedAt: string
   /** Most recently updated owned non-fork public repos (capped at 6). */
   recentRepos?: GitHubUserRepoSummary[]
+  /**
+   * True when a GitHub token was supplied, GitHub rejected it with 401, and
+   * the scan succeeded by retrying unauthenticated against the public profile.
+   */
+  tokenRejected?: boolean
 }
 
 // ─── PDF / Document ──────────────────────────────────────────────────────────

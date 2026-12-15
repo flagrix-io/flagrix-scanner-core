@@ -15,7 +15,7 @@ import type {
   UserProfileRuleset,
   UserScanOptions
 } from "../types/index.js"
-import { githubApiError } from "./api-error.js"
+import { githubApiError, isRateLimitResponse } from "./api-error.js"
 import { DEFAULT_USER_PROFILE_RULES } from "./user-profile-ruleset.js"
 
 interface GitHubAPIUser {
@@ -54,14 +54,15 @@ export async function scanGitHubUser(
   username: string,
   options: UserScanOptions = {}
 ): Promise<GitHubUserScanResult> {
-  const features = await fetchUserFeatures(username, options.githubToken)
-  return scoreUserProfile(features, options.userProfileRules)
+  const { features, tokenRejected } = await fetchUserFeatures(username, options.githubToken)
+  const scored = scoreUserProfile(features, options.userProfileRules)
+  return tokenRejected ? { ...scored, tokenRejected: true } : scored
 }
 
 async function fetchUserFeatures(
   username: string,
   githubToken?: string
-): Promise<GitHubUserFeatures> {
+): Promise<{ features: GitHubUserFeatures; tokenRejected: boolean }> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github.v3+json",
   }
@@ -71,8 +72,9 @@ async function fetchUserFeatures(
     headers["User-Agent"] = "Flagrix-Extension"
   }
 
-  if (githubToken) {
-    headers["Authorization"] = `Bearer ${githubToken}`
+  const token = githubToken?.trim()
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`
   }
 
   // None of the three depends on another, so they go out together: three
@@ -80,24 +82,51 @@ async function fetchUserFeatures(
   // still reported in the original order — the user lookup first, so a
   // missing account reads as "not found" rather than as a repo failure.
   const encodedUser = encodeURIComponent(username)
-  const [userResponse, reposResponse, eventsResponse] = await Promise.all([
-    fetch(`https://api.github.com/users/${encodedUser}`, { headers }),
-    fetch(
-      `https://api.github.com/users/${encodedUser}/repos?per_page=100&sort=updated`,
-      { headers }
-    ),
-    fetch(
-      `https://api.github.com/users/${encodedUser}/events/public?per_page=30`,
-      { headers }
-    ),
-  ])
+  const urls = [
+    `https://api.github.com/users/${encodedUser}`,
+    `https://api.github.com/users/${encodedUser}/repos?per_page=100&sort=updated`,
+    `https://api.github.com/users/${encodedUser}/events/public?per_page=30`,
+  ] as const
+
+  const fetchAll = (reqHeaders: Record<string, string>) =>
+    Promise.all([
+      fetch(urls[0], { headers: reqHeaders }),
+      fetch(urls[1], { headers: reqHeaders }),
+      fetch(urls[2], { headers: reqHeaders }),
+    ])
+
+  let responses = await fetchAll({ ...headers })
+  let tokenRejected = false
+  let tokenRejectedError: Error | null = null
+
+  if (token && responses.some((r) => r.status === 401)) {
+    const first401 = responses.find((r) => r.status === 401)!
+    tokenRejectedError = await githubApiError(first401)
+    await Promise.all(
+      responses.filter((r) => r !== first401).map((r) => r.body?.cancel().catch(() => {}))
+    )
+    delete headers["Authorization"]
+    tokenRejected = true
+    responses = await fetchAll({ ...headers })
+  }
+
+  const [userResponse, reposResponse, eventsResponse] = responses
+
+  const checkFailure = async (response: Response, fallback?: string): Promise<void> => {
+    if (response.ok) return
+    if (tokenRejected && tokenRejectedError && isRateLimitResponse(response)) {
+      await response.body?.cancel().catch(() => {})
+      throw tokenRejectedError
+    }
+    throw await githubApiError(response, fallback)
+  }
 
   if (!userResponse.ok) {
     if (userResponse.status === 404) throw new Error(`User "${username}" not found`)
-    throw await githubApiError(userResponse)
+    await checkFailure(userResponse)
   }
-  if (!reposResponse.ok) throw await githubApiError(reposResponse, "Failed to fetch repositories")
-  if (!eventsResponse.ok) throw await githubApiError(eventsResponse, "Failed to fetch events")
+  await checkFailure(reposResponse, "Failed to fetch repositories")
+  await checkFailure(eventsResponse, "Failed to fetch events")
 
   const [user, repos, events]: [GitHubAPIUser, GitHubAPIRepo[], GitHubAPIEvent[]] =
     await Promise.all([userResponse.json(), reposResponse.json(), eventsResponse.json()])
@@ -142,24 +171,27 @@ async function fetchUserFeatures(
   )
 
   return {
-    username: user.login,
-    accountAgeDays,
-    followers: user.followers,
-    following: user.following,
-    followerFollowingRatio,
-    publicRepos: user.public_repos,
-    ownedReposCount: ownedRepos.length,
-    totalStars,
-    repoStarRatio,
-    hasProfilePhoto: !user.avatar_url.includes("avatars/u/"),
-    isProfileComplete: !!(user.name && user.bio && user.location),
-    hasCompany: !!user.company,
-    hasBio: !!user.bio,
-    recentEventCount: recentEvents.length,
-    veryRecentEventCount: veryRecentEvents.length,
-    profileUrl: `https://github.com/${encodeURIComponent(user.login || username)}`,
-    scannedAt: new Date().toISOString(),
-    ...(recentRepos.length > 0 ? { recentRepos } : {}),
+    features: {
+      username: user.login,
+      accountAgeDays,
+      followers: user.followers,
+      following: user.following,
+      followerFollowingRatio,
+      publicRepos: user.public_repos,
+      ownedReposCount: ownedRepos.length,
+      totalStars,
+      repoStarRatio,
+      hasProfilePhoto: !user.avatar_url.includes("avatars/u/"),
+      isProfileComplete: !!(user.name && user.bio && user.location),
+      hasCompany: !!user.company,
+      hasBio: !!user.bio,
+      recentEventCount: recentEvents.length,
+      veryRecentEventCount: veryRecentEvents.length,
+      profileUrl: `https://github.com/${encodeURIComponent(user.login || username)}`,
+      scannedAt: new Date().toISOString(),
+      ...(recentRepos.length > 0 ? { recentRepos } : {}),
+    },
+    tokenRejected,
   }
 }
 
