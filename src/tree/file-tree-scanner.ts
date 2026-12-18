@@ -284,6 +284,172 @@ function configRuleScope(
 const INSTRUCTION_CONFIG =
   /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$|(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$|(?:^|\/)\.(?:cursor|windsurf)\/rules\/|(?:^|\/)\.claude\/(?:commands|agents|skills)\/|^\.github\/(?:copilot-instructions\.md$|(?:instructions|prompts)\/)/
 const INSTRUCTION_CONFIG_CI = new RegExp(INSTRUCTION_CONFIG.source, "i")
+const SKILL_FILE = /(?:^|\/)SKILL\.md$/i
+
+// Any indent: fences inside (nested) list items are indented too.
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})/
+// Marker and the spaces after it; the item's content starts past them.
+const LIST_ITEM = /^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)\S/
+// "Run bash setup.sh" in prose: an imperative with an interpreter and a path.
+const PROSE_INTERPRETER_RUN =
+  /\b(?:[Rr]un|[Ee]xecute)[ \t]+((?:ba|z)?sh|node|python3?|bun|deno|tsx|ruby|perl)[ \t]+([\w./-]+)/g
+// A negation right before the verb ("don't run", "never ever run"), not one
+// earlier in the sentence ("If not installed, run …").
+const NEGATION = /\b(?:not|never|don['\u2019]?t|avoid|no longer)[ \t]+(?:\w+[ \t]+)?$/i
+// Shell prompts copied with a command: `$ ./x.sh`, `% npm run setup`, `> pnpm dev`.
+// (Not `#`: in a shell block that starts a comment.)
+const SHELL_PROMPT = /^\s*(?:[$%>❯]|PS>)\s+/
+// What `./path` can run directly. Docs name source files the same way
+// (`./src/config.ts`), so other extensions are references, not commands.
+const DIRECT_SCRIPT_PATH = /(?:^|\/)(?:[^/.]+|[^/]+\.(?:sh|bash|zsh|ksh|command|py|rb|pl|ps1|bat|cmd))$/i
+
+/**
+ * Inline code spans on one line and the prose around them, CommonMark style:
+ * a run of N backticks opens a span that the next run of exactly N closes.
+ * A scan of the runs, not a backreference regex, which goes quadratic on a
+ * long run of backticks.
+ */
+function splitInlineCode(line: string): { spans: string[]; prose: string } {
+  const runs: Array<{ start: number; end: number }> = []
+  for (let i = 0; i < line.length; ) {
+    if (line.charCodeAt(i) !== 96) {
+      i++
+      continue
+    }
+    const start = i
+    while (i < line.length && line.charCodeAt(i) === 96) i++
+    runs.push({ start, end: i })
+  }
+  if (runs.length < 2) return { spans: [], prose: line }
+  // For each run, the index of the next run of the same length.
+  const next = new Array<number>(runs.length).fill(-1)
+  const lastByLength = new Map<number, number>()
+  for (let r = runs.length - 1; r >= 0; r--) {
+    const length = runs[r]!.end - runs[r]!.start
+    next[r] = lastByLength.get(length) ?? -1
+    lastByLength.set(length, r)
+  }
+  const spans: string[] = []
+  let prose = ""
+  let proseFrom = 0
+  for (let r = 0; r < runs.length; ) {
+    const close = next[r]!
+    if (close === -1) {
+      r++
+      continue
+    }
+    const body = line.slice(runs[r]!.end, runs[close]!.start)
+    if (body.trim() !== "") spans.push(body.trim())
+    prose += line.slice(proseFrom, runs[r]!.start) + " "
+    proseFrom = runs[close]!.end
+    r = close + 1
+  }
+  return { spans, prose: prose + line.slice(proseFrom) }
+}
+// `npm run setup` written as plain prose ("then npm run setup") still names a
+// script; only the explicit `run` form, so "use yarn workspaces" names nothing.
+const PROSE_PACKAGE_RUN = /\b(?:npm|pnpm|yarn|bun)[ \t]+run(?:-script)?[ \t]+[A-Za-z0-9@:._/-]+/g
+
+/**
+ * The commands a Markdown instruction file shows: fenced code block lines
+ * (shell prompts dropped), inline code spans, and `npm run <script>` in prose,
+ * one per line. What a coding agent would type when told to follow the file.
+ */
+export function instructionCommandText(content: string): string {
+  const lines: string[] = []
+  // A code line, minus its prompt; `#` lines are shell comments, not commands.
+  const pushCode = (line: string) => {
+    const command = line.replace(SHELL_PROMPT, "")
+    if (!/^\s*#/.test(command)) lines.push(command)
+  }
+  let fence: string | null = null
+  let previousBlank = true
+  let inIndentedBlock = false
+  // Column where the current list item's content starts, or -1 outside a
+  // list. Code inside an item is indented relative to it, CommonMark style.
+  let listIndent = -1
+  for (const line of content.split(/\r?\n/)) {
+    if (fence !== null) {
+      const close = line.match(FENCE_OPEN)
+      if (close && close[1]![0] === fence[0] && close[1]!.length >= fence.length && line.slice(close[0].length).trim() === "") {
+        fence = null
+        previousBlank = false
+        continue
+      }
+      pushCode(line)
+      continue
+    }
+    const blank = line.trim() === ""
+    const indent = blank ? 0 : leadingColumns(line)
+    const base = listIndent >= 0 ? listIndent : 0
+    // An indented code block (4 columns past its container) starts after a
+    // blank line and runs until a line indented less.
+    if (!blank && indent >= base + 4 && (previousBlank || inIndentedBlock)) {
+      inIndentedBlock = true
+      pushCode(line.trimStart())
+      previousBlank = false
+      continue
+    }
+    if (!blank) inIndentedBlock = false
+    const item = LIST_ITEM.exec(line)
+    if (item) listIndent = columnsOf(item[1]!)
+    // Less indented after a blank line ends the list; without one it is a
+    // lazy continuation of the item's paragraph.
+    else if (!blank && listIndent >= 0 && indent < listIndent && previousBlank) listIndent = -1
+    previousBlank = blank
+    if (blank) continue
+    // A fence opens at most 3 columns past its container's content.
+    const open = line.match(FENCE_OPEN)
+    if (open && indent - (item ? 0 : base) <= 3) {
+      fence = open[1]!
+      continue
+    }
+    const { spans, prose } = splitInlineCode(line)
+    for (const span of spans) pushCode(span)
+    // `npm run setup.` at the end of a sentence names `setup`.
+    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(trimSentencePunctuation(match[0]))
+    for (const match of prose.matchAll(PROSE_INTERPRETER_RUN)) {
+      const before = prose.slice(Math.max(0, match.index! - 40), match.index!)
+      if (NEGATION.test(before)) continue
+      lines.push(`${match[1]} ${trimSentencePunctuation(match[2]!)}`)
+    }
+  }
+  return lines.join("\n")
+}
+
+/** Width of leading whitespace, tabs to the next multiple of 4. */
+function columnsOf(text: string): number {
+  let column = 0
+  for (const ch of text) column = ch === "\t" ? column + 4 - (column % 4) : column + 1
+  return column
+}
+
+function leadingColumns(line: string): number {
+  let end = 0
+  while (end < line.length && (line[end] === " " || line[end] === "\t")) end++
+  return columnsOf(line.slice(0, end))
+}
+
+function trimSentencePunctuation(text: string): string {
+  let end = text.length
+  while (end > 0 && ".,;:!?)".includes(text[end - 1]!)) end--
+  return text.slice(0, end)
+}
+
+/**
+ * `./path` scripts run directly in instruction-file commands, resolved from
+ * `base`. Interpreter forms (`bash x.sh`, `node x.js`) are already taken by
+ * `extractCommandTargets`.
+ */
+export function extractInstructionScriptTargets(commands: string, base: string): string[] {
+  const targets = new Set<string>()
+  for (const match of commands.matchAll(SHELL_RELATIVE_SCRIPT)) {
+    if (!DIRECT_SCRIPT_PATH.test(match[1]!)) continue
+    const path = resolveRepoPath(base, match[1]!)
+    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+  }
+  return [...targets]
+}
 const README_CONFIG = /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i
 
 /**
@@ -2462,6 +2628,12 @@ export async function scanFileTree(
   // Hooks in a folder core.hooksPath named, local/included/bare Git configs,
   // `.git` gitfiles, and npm 12 extension-file targets are executed configs
   // too, which their paths alone cannot always say.
+  const instructionFile = (matchPath: string) =>
+    matchesAtProjectRoot(
+      matchPath,
+      projectRoots.caseInsensitive ? INSTRUCTION_CONFIG_CI : INSTRUCTION_CONFIG,
+      projectRoots
+    )
   const executedConfig = (path: string) =>
     isExecutedConfigWithIndex(path, projectRoots) ||
     isGitHook(path) ||
@@ -2486,6 +2658,10 @@ export async function scanFileTree(
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
   const gitHookScriptRefs: Array<{ sourceFile: string; refs: PackageScriptRef[] }> = []
+  // Scripts that coding-agent instruction files (CLAUDE.md, AGENTS.md,
+  // SKILL.md, Cursor rules, Copilot instructions) tell the agent to run.
+  const agentInstructionEntries: LocalScriptEntry[] = []
+  const agentInstructionScriptRefs: Array<{ sourceFile: string; refs: PackageScriptRef[]; workingDirs: string[] }> = []
   interface RootPackageManifest {
     manifestPath: string
     dir: string
@@ -2499,6 +2675,9 @@ export async function scanFileTree(
   const allowScriptsPolicies: AllowScriptsPolicy[] = []
   const suspiciousSpecDeps = new Set<string>()
   const installHookFiles = new Set<string>()
+  // Read for instruction-file tracing, on a budget of their own so they never
+  // crowd out what hooks and executed configs run.
+  const instructionScriptFiles = new Set<string>()
   const unskip = (path: string) => {
     for (const listed of skippedByReason.values()) {
       const index = listed.findIndex((skipped) => skipped.path === path)
@@ -3162,13 +3341,18 @@ export async function scanFileTree(
       const hook = isGitHook(file.path)
       const invocations: LocalScriptInvocation[] = []
       const seenInvocations = new Set<string>()
-      const addResolvedTarget = (rawTarget: string, workingDir?: string) => {
+      const addResolvedTarget = (
+        rawTarget: string,
+        workingDir?: string,
+        into: LocalScriptInvocation[] = invocations,
+        seen: Set<string> = seenInvocations
+      ) => {
         const item = findBlob(rawTarget, file.path)
         const resolved = item ? item.path : rawTarget
         const key = `${workingDir ?? ""}\0${resolved}`
-        if (!seenInvocations.has(key)) {
-          seenInvocations.add(key)
-          invocations.push(
+        if (!seen.has(key)) {
+          seen.add(key)
+          into.push(
             workingDir !== undefined ? { target: resolved, workingDir } : { target: resolved }
           )
         }
@@ -3203,6 +3387,39 @@ export async function scanFileTree(
         const base = defaultConfigBaseDir(file.path, projectRoots.caseInsensitive)
         for (const target of extractCommandTargets(content, fileMatchPath, false, base)) {
           addResolvedTarget(target, base)
+        }
+        if (instructionFile(fileMatchPath)) {
+          // Commands an agent is told to run: `./scripts/init.sh` and
+          // `npm run setup` in code spans and blocks, which the prose
+          // extraction above doesn't take as commands.
+          // Only the commands, not the prose around them, count as what the
+          // agent is told to run.
+          const commands = instructionCommandText(content)
+          const instructionInvocations: LocalScriptInvocation[] = []
+          const seenInstruction = new Set<string>()
+          const dirs = [base]
+          // A skill's own scripts are named relative to its folder.
+          const ownDir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ""
+          if (SKILL_FILE.test(fileMatchPath) && ownDir !== base) dirs.push(ownDir)
+          for (const dir of dirs) {
+            const fromCommands = new Set([
+              ...extractInstructionScriptTargets(commands, dir),
+              ...extractCommandTargets(commands, fileMatchPath, false, dir),
+            ])
+            for (const target of fromCommands) {
+              // Only the skill folder's own scripts: a path that is not
+              // there was meant from the project root.
+              if (dir !== base && !findBlob(target)) continue
+              addResolvedTarget(target, dir, instructionInvocations, seenInstruction)
+            }
+          }
+          const refs = parsePackageScriptRefs(commands)
+          if (refs.length > 0 && !skippedAsTest(file.path)) {
+            agentInstructionScriptRefs.push({ sourceFile: file.path, refs, workingDirs: [base] })
+          }
+          if (instructionInvocations.length > 0 && !skippedAsTest(file.path)) {
+            mergeLocalScriptEntry(agentInstructionEntries, file.path, instructionInvocations)
+          }
         }
       }
       if (!skippedAsTest(file.path)) {
@@ -3651,7 +3868,57 @@ export async function scanFileTree(
       return []
     }
 
-    if (gitHookScriptRefs.length > 0 && rootPackageManifests.size > 0) {
+    // `npm run <script>` from a hook or instruction file: the files the
+    // script (and the scripts it runs) invokes, from each manifest that
+    // serves one of `candidateRoots`. `executed`: runs without being asked.
+    const resolvePackageScriptRefs = async (
+      sourceFile: string,
+      refs: readonly PackageScriptRef[],
+      candidateRoots: ReadonlySet<string>,
+      executed: boolean
+    ): Promise<{ invocations: LocalScriptInvocation[]; queuedMore: boolean }> => {
+      const matchingManifests = new Map<string, RootPackageManifest>()
+      for (const workingDir of candidateRoots) {
+        for (const manifest of resolveManifestsForWorkingDir(workingDir)) {
+          matchingManifests.set(manifest.manifestPath, manifest)
+        }
+      }
+      const invocations: LocalScriptInvocation[] = []
+      const seenInv = new Set<string>()
+      let queuedMore = false
+      for (const manifest of matchingManifests.values()) {
+        for (const cmd of packageScriptCommands(packageScriptNames(refs, manifest.scripts), manifest.scripts)) {
+          await prepareScriptTargets(cmd, manifest.manifestPath, manifest.dir)
+          for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
+            const item = findBlob(target, sourceFile)
+            const resolvedPath = item ? item.path : target
+            const key = `${manifest.dir}\0${resolvedPath}`
+            if (!seenInv.has(key)) {
+              seenInv.add(key)
+              invocations.push({ target: resolvedPath, workingDir: manifest.dir })
+            }
+            if (item && executed) markRunTarget(item.path)
+            const budget = executed ? installHookFiles : instructionScriptFiles
+            if (
+              item &&
+              !queued.has(item.path) &&
+              budget.size < MAX_INSTALL_HOOK_FILES &&
+              !tooLargeToRead(item, executed)
+            ) {
+              budget.add(item.path)
+              unskip(item.path)
+              queued.add(item.path)
+              commandTargets.add(item.path)
+              filesToScan.push(item)
+              queuedMore = true
+            }
+          }
+        }
+      }
+      return { invocations, queuedMore }
+    }
+
+    if ((gitHookScriptRefs.length > 0 || agentInstructionScriptRefs.length > 0) && rootPackageManifests.size > 0) {
       let queuedScriptTargets = false
       for (const ref of gitHookScriptRefs) {
         const candidateRoots = new Set<string>()
@@ -3663,46 +3930,16 @@ export async function scanFileTree(
           for (const originRoot of origins) candidateRoots.add(originRoot)
         }
         if (candidateRoots.size === 0) candidateRoots.add("")
-
-        const matchingManifests = new Map<string, RootPackageManifest>()
-        for (const workingDir of candidateRoots) {
-          for (const manifest of resolveManifestsForWorkingDir(workingDir)) {
-            matchingManifests.set(manifest.manifestPath, manifest)
-          }
-        }
-
-        const resolvedInvocations: LocalScriptInvocation[] = []
-        const seenInv = new Set<string>()
-        for (const manifest of matchingManifests.values()) {
-          for (const cmd of packageScriptCommands(packageScriptNames(ref.refs, manifest.scripts), manifest.scripts)) {
-            await prepareScriptTargets(cmd, manifest.manifestPath, manifest.dir)
-            for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
-              const item = findBlob(target, ref.sourceFile)
-              const resolvedPath = item ? item.path : target
-              const key = `${manifest.dir}\0${resolvedPath}`
-              if (!seenInv.has(key)) {
-                seenInv.add(key)
-                resolvedInvocations.push({ target: resolvedPath, workingDir: manifest.dir })
-              }
-              if (item) markRunTarget(item.path)
-              if (
-                item &&
-                !queued.has(item.path) &&
-                installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
-                !tooLargeToRead(item, true)
-              ) {
-                installHookFiles.add(item.path)
-                unskip(item.path)
-                queued.add(item.path)
-                commandTargets.add(item.path)
-                filesToScan.push(item)
-                queuedScriptTargets = true
-              }
-            }
-          }
-        }
-        if (resolvedInvocations.length === 0) continue
-        mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolvedInvocations)
+        const resolved = await resolvePackageScriptRefs(ref.sourceFile, ref.refs, candidateRoots, true)
+        if (resolved.queuedMore) queuedScriptTargets = true
+        if (resolved.invocations.length === 0) continue
+        mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolved.invocations)
+      }
+      for (const ref of agentInstructionScriptRefs) {
+        const resolved = await resolvePackageScriptRefs(ref.sourceFile, ref.refs, new Set(ref.workingDirs), false)
+        if (resolved.queuedMore) queuedScriptTargets = true
+        if (resolved.invocations.length === 0) continue
+        mergeLocalScriptEntry(agentInstructionEntries, ref.sourceFile, resolved.invocations)
       }
       if (cursor < filesToScan.length || queuedScriptTargets || reanalysis.length > 0 || pendingHookOrigins.size > 0 || pendingTreeRootHooks.size > 0) await drainQueue()
     }
@@ -3719,9 +3956,14 @@ export async function scanFileTree(
       gitHookEntries.length > 0 ||
       gitConfigEntries.length > 0 ||
       npmExtensionFiles.size > 0 ||
-      mcpLocalScriptEntries.length > 0
+      mcpLocalScriptEntries.length > 0 ||
+      agentInstructionEntries.length > 0
     const dirOfPath = (path: string) =>
       path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+    // Scripts an instruction file names run only when an agent is asked to,
+    // so they don't count as run targets (test files stay tests) or as
+    // executed files left unread.
+    const instructionGroups = new WeakSet<LocalScriptInvocation[]>()
     const closureGroups = (): LocalScriptInvocation[][] => [
       ...installHooks.map((hook) => {
         const cwd = dirOfPath(hook.manifest)
@@ -3737,6 +3979,11 @@ export async function scanFileTree(
       ...mcpLocalScriptEntries.map((entry) =>
         entryInvocations(entry, [defaultConfigBaseDir(entry.sourceFile, projectRoots.caseInsensitive)])
       ),
+      ...agentInstructionEntries.map((entry) => {
+        const group = entryInvocations(entry)
+        instructionGroups.add(group)
+        return group
+      }),
     ]
     const resolveBlobPathSilently = (path: string): string | undefined => {
       const direct = blobsByPath.get(path)
@@ -3792,7 +4039,9 @@ export async function scanFileTree(
       const seenGroupKey = new Set<string>()
       for (const group of closureGroups()) {
         if (group.length === 0) continue
-        const groupKey = group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
+        const executed = !instructionGroups.has(group)
+        const groupKey =
+          `${executed ? "x" : "i"}\n` + group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
         if (seenGroupKey.has(groupKey)) continue
         seenGroupKey.add(groupKey)
         for (const path of localScriptClosureInvocations(
@@ -3805,17 +4054,20 @@ export async function scanFileTree(
         ).paths) {
           // Reached from an install hook, hook or executed config: a test
           // file read as a test until now is analyzed again.
-          const queuedBefore = reanalysis.length
-          markRunTarget(path)
-          if (reanalysis.length > queuedBefore) {
-            scriptParseCache.delete(path)
-            queuedMore = true
+          if (executed) {
+            const queuedBefore = reanalysis.length
+            markRunTarget(path)
+            if (reanalysis.length > queuedBefore) {
+              scriptParseCache.delete(path)
+              queuedMore = true
+            }
           }
           if (scannedContent.has(path) || queued.has(path)) continue
-          if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
+          const budget = executed ? installHookFiles : instructionScriptFiles
+          if (budget.size >= MAX_INSTALL_HOOK_FILES) break
           const item = blobsByPath.get(path)
-          if (!item || tooLargeToRead(item, true)) continue
-          installHookFiles.add(path)
+          if (!item || tooLargeToRead(item, executed)) continue
+          budget.add(path)
           unskip(path)
           queued.add(path)
           commandTargets.add(path)
@@ -3882,6 +4134,17 @@ export async function scanFileTree(
     )
     findings.push(...mcpComboFindings)
     patternsMatched += mcpComboFindings.length
+
+    const instructionFindings = evaluateAgentInstructionCapabilities(
+      agentInstructionEntries,
+      scannedContent,
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
+    )
+    findings.push(...instructionFindings)
+    patternsMatched += instructionFindings.length
 
     if (options.osvFeed) {
       const alreadyFlagged = new Set(
@@ -5411,6 +5674,34 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
   )
 }
 
+// Credential reads that aren't an API client using its own token: dumping the
+// whole environment, or reading key, cloud, registry, wallet and browser
+// stores. Scripts an agent is told to run (`fetch-data` with GITHUB_TOKEN)
+// read named tokens all the time.
+// A store only counts when something reads it: `touch ~/.npmrc`, `test -f`,
+// `cat > ~/.npmrc <<EOF` and `cp template ~/.npmrc` are setup, not theft.
+const CREDENTIAL_HARVEST_PATTERN = new RegExp(
+  String.raw`JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|find-(?:generic|internet)-password|` +
+    // `tar` only when creating or appending (`tar czf out.tgz ~/.ssh`), not
+    // extracting into a folder (`tar -xf keys.tar -C ~/.ssh`).
+    String.raw`(?:(?:\b(?:cat|base64|xxd|zip)|\btar[ \t]+(?!-C\b|-{0,2}[a-z]*x)-{0,2}[a-z]*[cr][a-z]*)[ \t][^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
+    // The file itself, not `id_rsa.pub`, `id_rsa-cert.pub` or `.npmrc.example`.
+    // ...and a name of its own: `config/project.npmrc` is not `.npmrc`.
+    String.raw`(?:(?<=^|[\s"'\x60/=(~])(?:\.npmrc|\.ssh[\\/]?|\.aws[\\/]credentials|\.docker[\\/]config(?:\.json)?)|\bid_(?:rsa|ed25519|ecdsa|dsa)|Login Data|\bwallet\.dat)` +
+    String.raw`(?=[\s"'\x60)\]},;|&<>]|$)`,
+  "i"
+)
+
+const INSTRUCTION_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
+  MCP_CAPABILITIES[0]!,
+  INSTALL_CAPABILITIES[1]!,
+  {
+    label: "reads credential stores or the whole environment",
+    test: (text) => CREDENTIAL_HARVEST_PATTERN.test(text),
+  },
+  INSTALL_CAPABILITIES[3]!,
+]
+
 function mcpScriptCapabilities(texts: readonly string[]): string[] {
   return MCP_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
     ({ label }) => label
@@ -5833,6 +6124,60 @@ export function evaluateMcpAndAgentCombos(
     }
   }
 
+  return findings
+}
+
+/**
+ * Scripts a coding-agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md,
+ * Cursor rules, Copilot instructions, slash commands) tells the agent to run,
+ * scored by what the script and its local imports can do. The agent runs
+ * them on request rather than on clone, so a capability alone is medium;
+ * high takes obfuscation, or a credential-store read next to
+ * download-and-execute in one file. Setup scripts that `curl | sh` an
+ * installer or edit `~/.bashrc` are common, so neither alone escalates, and
+ * reading a named token (`GITHUB_TOKEN`) is not a capability here at all.
+ */
+export function evaluateAgentInstructionCapabilities(
+  entries: readonly LocalScriptEntry[],
+  contents: ReadonlyMap<string, string>,
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+  for (const entry of entries) {
+    const files = localScriptClosureInvocations(
+      entryInvocations(entry),
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    ).paths
+    const readable = files.filter((path) => contents.has(path))
+    if (readable.length === 0) continue
+    const texts = readable.map((path) => textForCapabilities(path, contents.get(path)!))
+    const capabilities = INSTRUCTION_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
+      ({ label }) => label
+    )
+    if (capabilities.length === 0) continue
+    const downloadExec = MCP_CAPABILITIES[0]!.test
+    const severe =
+      capabilities.includes("is obfuscated") ||
+      texts.some((text) => downloadExec(text) && CREDENTIAL_HARVEST_PATTERN.test(text))
+    findings.push({
+      severity: severe ? "high" : "medium",
+      confidence: severe ? "high" : "medium",
+      type: severe ? "MALWARE_SIGNATURE" : "SUPPLY_CHAIN_RISK",
+      pattern: "AGENT_INSTRUCTION_SCRIPT_CAPABILITY",
+      file: entry.sourceFile,
+      files: readable,
+      description: `Agent instruction file tells the coding agent to run a local script (${entry.targets.join(", ")}) that ${capabilities.join(", ")}`,
+      codeExplanation:
+        "This committed instruction file asks an AI coding agent to run a repository script. An agent following the file runs it on your machine; the script closure carries dangerous host capabilities.",
+    })
+  }
   return findings
 }
 
