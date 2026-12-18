@@ -287,13 +287,57 @@ const INSTRUCTION_CONFIG_CI = new RegExp(INSTRUCTION_CONFIG.source, "i")
 const SKILL_FILE = /(?:^|\/)SKILL\.md$/i
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+const INDENTED_CODE = /^(?: {4}|\t)/
 // Shell prompts copied with a command: `$ ./x.sh`, `% npm run setup`, `> pnpm dev`.
 // (Not `#`: in a shell block that starts a comment.)
 const SHELL_PROMPT = /^\s*(?:[$%>❯]|PS>)\s+/
 // What `./path` can run directly. Docs name source files the same way
 // (`./src/config.ts`), so other extensions are references, not commands.
 const DIRECT_SCRIPT_PATH = /(?:^|\/)(?:[^/.]+|[^/]+\.(?:sh|bash|zsh|ksh|command|py|rb|pl|ps1|bat|cmd))$/i
-const INLINE_CODE = /(`+)([^`\n]+?)\1(?!`)/g
+
+/**
+ * Inline code spans on one line and the prose around them, CommonMark style:
+ * a run of N backticks opens a span that the next run of exactly N closes.
+ * A scan of the runs, not a backreference regex, which goes quadratic on a
+ * long run of backticks.
+ */
+function splitInlineCode(line: string): { spans: string[]; prose: string } {
+  const runs: Array<{ start: number; end: number }> = []
+  for (let i = 0; i < line.length; ) {
+    if (line.charCodeAt(i) !== 96) {
+      i++
+      continue
+    }
+    const start = i
+    while (i < line.length && line.charCodeAt(i) === 96) i++
+    runs.push({ start, end: i })
+  }
+  if (runs.length < 2) return { spans: [], prose: line }
+  // For each run, the index of the next run of the same length.
+  const next = new Array<number>(runs.length).fill(-1)
+  const lastByLength = new Map<number, number>()
+  for (let r = runs.length - 1; r >= 0; r--) {
+    const length = runs[r]!.end - runs[r]!.start
+    next[r] = lastByLength.get(length) ?? -1
+    lastByLength.set(length, r)
+  }
+  const spans: string[] = []
+  let prose = ""
+  let proseFrom = 0
+  for (let r = 0; r < runs.length; ) {
+    const close = next[r]!
+    if (close === -1) {
+      r++
+      continue
+    }
+    const body = line.slice(runs[r]!.end, runs[close]!.start)
+    if (body.trim() !== "") spans.push(body.trim())
+    prose += line.slice(proseFrom, runs[r]!.start) + " "
+    proseFrom = runs[close]!.end
+    r = close + 1
+  }
+  return { spans, prose: prose + line.slice(proseFrom) }
+}
 // `npm run setup` written as plain prose ("then npm run setup") still names a
 // script; only the explicit `run` form, so "use yarn workspaces" names nothing.
 const PROSE_PACKAGE_RUN = /\b(?:npm|pnpm|yarn|bun)[ \t]+run(?:-script)?[ \t]+[A-Za-z0-9@:._/-]+/g
@@ -305,25 +349,44 @@ const PROSE_PACKAGE_RUN = /\b(?:npm|pnpm|yarn|bun)[ \t]+run(?:-script)?[ \t]+[A-
  */
 export function instructionCommandText(content: string): string {
   const lines: string[] = []
+  // A code line, minus its prompt; `#` lines are shell comments, not commands.
+  const pushCode = (line: string) => {
+    if (!/^\s*#/.test(line)) lines.push(line.replace(SHELL_PROMPT, ""))
+  }
   let fence: string | null = null
+  let previousBlank = true
+  let inIndentedBlock = false
   for (const line of content.split(/\r?\n/)) {
     if (fence !== null) {
       const close = line.match(FENCE_OPEN)
       if (close && close[1]![0] === fence[0] && close[1]!.length >= fence.length && line.slice(close[0].length).trim() === "") {
         fence = null
+        previousBlank = false
         continue
       }
-      lines.push(line.replace(SHELL_PROMPT, ""))
+      pushCode(line)
       continue
     }
+    const blank = line.trim() === ""
+    // An indented code block starts after a blank line and runs until a
+    // non-blank line that isn't indented.
+    if (!blank && INDENTED_CODE.test(line) && (previousBlank || inIndentedBlock)) {
+      inIndentedBlock = true
+      pushCode(line.replace(INDENTED_CODE, ""))
+      previousBlank = false
+      continue
+    }
+    if (!blank) inIndentedBlock = false
+    previousBlank = blank
     const open = line.match(FENCE_OPEN)
     if (open) {
       fence = open[1]!
       continue
     }
-    for (const match of line.matchAll(INLINE_CODE)) lines.push(match[2]!.trim().replace(SHELL_PROMPT, ""))
-    const prose = line.replace(INLINE_CODE, " ")
-    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(match[0])
+    const { spans, prose } = splitInlineCode(line)
+    for (const span of spans) pushCode(span)
+    // `npm run setup.` at the end of a sentence names `setup`.
+    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(match[0].replace(/[.,;:!?]+$/, ""))
   }
   return lines.join("\n")
 }
@@ -2567,6 +2630,9 @@ export async function scanFileTree(
   const allowScriptsPolicies: AllowScriptsPolicy[] = []
   const suspiciousSpecDeps = new Set<string>()
   const installHookFiles = new Set<string>()
+  // Read for instruction-file tracing, on a budget of their own so they never
+  // crowd out what hooks and executed configs run.
+  const instructionScriptFiles = new Set<string>()
   const unskip = (path: string) => {
     for (const listed of skippedByReason.values()) {
       const index = listed.findIndex((skipped) => skipped.path === path)
@@ -3230,13 +3296,18 @@ export async function scanFileTree(
       const hook = isGitHook(file.path)
       const invocations: LocalScriptInvocation[] = []
       const seenInvocations = new Set<string>()
-      const addResolvedTarget = (rawTarget: string, workingDir?: string) => {
+      const addResolvedTarget = (
+        rawTarget: string,
+        workingDir?: string,
+        into: LocalScriptInvocation[] = invocations,
+        seen: Set<string> = seenInvocations
+      ) => {
         const item = findBlob(rawTarget, file.path)
         const resolved = item ? item.path : rawTarget
         const key = `${workingDir ?? ""}\0${resolved}`
-        if (!seenInvocations.has(key)) {
-          seenInvocations.add(key)
-          invocations.push(
+        if (!seen.has(key)) {
+          seen.add(key)
+          into.push(
             workingDir !== undefined ? { target: resolved, workingDir } : { target: resolved }
           )
         }
@@ -3276,29 +3347,33 @@ export async function scanFileTree(
           // Commands an agent is told to run: `./scripts/init.sh` and
           // `npm run setup` in code spans and blocks, which the prose
           // extraction above doesn't take as commands.
+          // Only the commands, not the prose around them, count as what the
+          // agent is told to run.
           const commands = instructionCommandText(content)
+          const instructionInvocations: LocalScriptInvocation[] = []
+          const seenInstruction = new Set<string>()
           const dirs = [base]
           // A skill's own scripts are named relative to its folder.
           const ownDir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ""
           if (SKILL_FILE.test(fileMatchPath) && ownDir !== base) dirs.push(ownDir)
           for (const dir of dirs) {
-            const fromCommands = new Set(extractInstructionScriptTargets(commands, dir))
-            if (dir !== base) {
-              for (const target of extractCommandTargets(content, fileMatchPath, false, dir)) fromCommands.add(target)
-            }
+            const fromCommands = new Set([
+              ...extractInstructionScriptTargets(commands, dir),
+              ...extractCommandTargets(commands, fileMatchPath, false, dir),
+            ])
             for (const target of fromCommands) {
               // Only the skill folder's own scripts: a path that is not
               // there was meant from the project root.
               if (dir !== base && !findBlob(target)) continue
-              addResolvedTarget(target, dir)
+              addResolvedTarget(target, dir, instructionInvocations, seenInstruction)
             }
           }
           const refs = parsePackageScriptRefs(commands)
           if (refs.length > 0 && !skippedAsTest(file.path)) {
             agentInstructionScriptRefs.push({ sourceFile: file.path, refs, workingDirs: [base] })
           }
-          if (invocations.length > 0 && !skippedAsTest(file.path)) {
-            mergeLocalScriptEntry(agentInstructionEntries, file.path, invocations)
+          if (instructionInvocations.length > 0 && !skippedAsTest(file.path)) {
+            mergeLocalScriptEntry(agentInstructionEntries, file.path, instructionInvocations)
           }
         }
       }
@@ -3778,13 +3853,14 @@ export async function scanFileTree(
               invocations.push({ target: resolvedPath, workingDir: manifest.dir })
             }
             if (item && executed) markRunTarget(item.path)
+            const budget = executed ? installHookFiles : instructionScriptFiles
             if (
               item &&
               !queued.has(item.path) &&
-              installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
+              budget.size < MAX_INSTALL_HOOK_FILES &&
               !tooLargeToRead(item, executed)
             ) {
-              installHookFiles.add(item.path)
+              budget.add(item.path)
               unskip(item.path)
               queued.add(item.path)
               commandTargets.add(item.path)
@@ -3839,6 +3915,10 @@ export async function scanFileTree(
       agentInstructionEntries.length > 0
     const dirOfPath = (path: string) =>
       path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
+    // Scripts an instruction file names run only when an agent is asked to,
+    // so they don't count as run targets (test files stay tests) or as
+    // executed files left unread.
+    const instructionGroups = new WeakSet<LocalScriptInvocation[]>()
     const closureGroups = (): LocalScriptInvocation[][] => [
       ...installHooks.map((hook) => {
         const cwd = dirOfPath(hook.manifest)
@@ -3854,7 +3934,11 @@ export async function scanFileTree(
       ...mcpLocalScriptEntries.map((entry) =>
         entryInvocations(entry, [defaultConfigBaseDir(entry.sourceFile, projectRoots.caseInsensitive)])
       ),
-      ...agentInstructionEntries.map((entry) => entryInvocations(entry)),
+      ...agentInstructionEntries.map((entry) => {
+        const group = entryInvocations(entry)
+        instructionGroups.add(group)
+        return group
+      }),
     ]
     const resolveBlobPathSilently = (path: string): string | undefined => {
       const direct = blobsByPath.get(path)
@@ -3910,7 +3994,9 @@ export async function scanFileTree(
       const seenGroupKey = new Set<string>()
       for (const group of closureGroups()) {
         if (group.length === 0) continue
-        const groupKey = group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
+        const executed = !instructionGroups.has(group)
+        const groupKey =
+          `${executed ? "x" : "i"}\n` + group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
         if (seenGroupKey.has(groupKey)) continue
         seenGroupKey.add(groupKey)
         for (const path of localScriptClosureInvocations(
@@ -3923,17 +4009,20 @@ export async function scanFileTree(
         ).paths) {
           // Reached from an install hook, hook or executed config: a test
           // file read as a test until now is analyzed again.
-          const queuedBefore = reanalysis.length
-          markRunTarget(path)
-          if (reanalysis.length > queuedBefore) {
-            scriptParseCache.delete(path)
-            queuedMore = true
+          if (executed) {
+            const queuedBefore = reanalysis.length
+            markRunTarget(path)
+            if (reanalysis.length > queuedBefore) {
+              scriptParseCache.delete(path)
+              queuedMore = true
+            }
           }
           if (scannedContent.has(path) || queued.has(path)) continue
-          if (installHookFiles.size >= MAX_INSTALL_HOOK_FILES) break
+          const budget = executed ? installHookFiles : instructionScriptFiles
+          if (budget.size >= MAX_INSTALL_HOOK_FILES) break
           const item = blobsByPath.get(path)
-          if (!item || tooLargeToRead(item, true)) continue
-          installHookFiles.add(path)
+          if (!item || tooLargeToRead(item, executed)) continue
+          budget.add(path)
           unskip(path)
           queued.add(path)
           commandTargets.add(path)
@@ -5544,8 +5633,14 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
 // whole environment, or reading key, cloud, registry, wallet and browser
 // stores. Scripts an agent is told to run (`fetch-data` with GITHUB_TOKEN)
 // read named tokens all the time.
-const CREDENTIAL_HARVEST_PATTERN =
-  /JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]|\.docker[\\/]config|trufflehog|find-(?:generic|internet)-password|Login Data|\bwallet\.dat\b/i
+// A store only counts when something reads it: `touch ~/.npmrc`, `test -f`,
+// `cat > ~/.npmrc <<EOF` and `cp template ~/.npmrc` are setup, not theft.
+const CREDENTIAL_HARVEST_PATTERN = new RegExp(
+  String.raw`JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|find-(?:generic|internet)-password|` +
+    String.raw`(?:\b(?:cat|base64|xxd|scp|tar|zip)[ \t]+[^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
+    String.raw`(?:\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]credentials|\.docker[\\/]config|Login Data|\bwallet\.dat\b)`,
+  "i"
+)
 
 const INSTRUCTION_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
   MCP_CAPABILITIES[0]!,
