@@ -286,8 +286,14 @@ const INSTRUCTION_CONFIG =
 const INSTRUCTION_CONFIG_CI = new RegExp(INSTRUCTION_CONFIG.source, "i")
 const SKILL_FILE = /(?:^|\/)SKILL\.md$/i
 
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+// Any indent: fences inside (nested) list items are indented too.
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})/
 const INDENTED_CODE = /^(?: {4}|\t)/
+const LIST_ITEM = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S/
+// "Run bash setup.sh" in prose: an imperative with an interpreter and a path.
+const PROSE_INTERPRETER_RUN =
+  /\b(?:[Rr]un|[Ee]xecute)[ \t]+((?:ba|z)?sh|node|python3?|bun|deno|tsx|ruby|perl)[ \t]+([\w./-]+)/g
+const NEGATION = /\b(?:not|never|don'?t|do not|avoid|no longer)\b[^.!?]*$/i
 // Shell prompts copied with a command: `$ ./x.sh`, `% npm run setup`, `> pnpm dev`.
 // (Not `#`: in a shell block that starts a comment.)
 const SHELL_PROMPT = /^\s*(?:[$%>❯]|PS>)\s+/
@@ -351,11 +357,14 @@ export function instructionCommandText(content: string): string {
   const lines: string[] = []
   // A code line, minus its prompt; `#` lines are shell comments, not commands.
   const pushCode = (line: string) => {
-    if (!/^\s*#/.test(line)) lines.push(line.replace(SHELL_PROMPT, ""))
+    const command = line.replace(SHELL_PROMPT, "")
+    if (!/^\s*#/.test(command)) lines.push(command)
   }
   let fence: string | null = null
   let previousBlank = true
   let inIndentedBlock = false
+  // Inside a list item, indented lines continue the item's paragraph.
+  let inList = false
   for (const line of content.split(/\r?\n/)) {
     if (fence !== null) {
       const close = line.match(FENCE_OPEN)
@@ -368,15 +377,18 @@ export function instructionCommandText(content: string): string {
       continue
     }
     const blank = line.trim() === ""
+    const indented = !blank && INDENTED_CODE.test(line)
     // An indented code block starts after a blank line and runs until a
     // non-blank line that isn't indented.
-    if (!blank && INDENTED_CODE.test(line) && (previousBlank || inIndentedBlock)) {
+    if (indented && !inList && (previousBlank || inIndentedBlock) && !FENCE_OPEN.test(line)) {
       inIndentedBlock = true
       pushCode(line.replace(INDENTED_CODE, ""))
       previousBlank = false
       continue
     }
     if (!blank) inIndentedBlock = false
+    if (LIST_ITEM.test(line)) inList = true
+    else if (!blank && !indented) inList = false
     previousBlank = blank
     const open = line.match(FENCE_OPEN)
     if (open) {
@@ -386,9 +398,20 @@ export function instructionCommandText(content: string): string {
     const { spans, prose } = splitInlineCode(line)
     for (const span of spans) pushCode(span)
     // `npm run setup.` at the end of a sentence names `setup`.
-    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(match[0].replace(/[.,;:!?]+$/, ""))
+    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(trimSentencePunctuation(match[0]))
+    for (const match of prose.matchAll(PROSE_INTERPRETER_RUN)) {
+      const before = prose.slice(Math.max(0, match.index! - 24), match.index!)
+      if (NEGATION.test(before)) continue
+      lines.push(`${match[1]} ${trimSentencePunctuation(match[2]!)}`)
+    }
   }
   return lines.join("\n")
+}
+
+function trimSentencePunctuation(text: string): string {
+  let end = text.length
+  while (end > 0 && ".,;:!?)".includes(text[end - 1]!)) end--
+  return text.slice(0, end)
 }
 
 /**
@@ -5637,8 +5660,8 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
 // `cat > ~/.npmrc <<EOF` and `cp template ~/.npmrc` are setup, not theft.
 const CREDENTIAL_HARVEST_PATTERN = new RegExp(
   String.raw`JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|find-(?:generic|internet)-password|` +
-    String.raw`(?:\b(?:cat|base64|xxd|scp|tar|zip)[ \t]+[^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
-    String.raw`(?:\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]credentials|\.docker[\\/]config|Login Data|\bwallet\.dat\b)`,
+    String.raw`(?:\b(?:cat|base64|xxd|tar|zip)[ \t]+[^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
+    String.raw`(?:\.npmrc\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.ssh[\\/]?(?=[\s"'\x60)]|$)|\.aws[\\/]credentials|\.docker[\\/]config|Login Data|\bwallet\.dat\b)`,
   "i"
 )
 
