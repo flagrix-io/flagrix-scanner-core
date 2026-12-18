@@ -2737,10 +2737,19 @@ export async function scanFileTree(
 
   // `executed`: the target runs without being asked for, from a hook, a Git
   // config or an executed config, rather than from a script someone runs.
-  const queueCommandTarget = (target: string, sourceFile?: string, executed = false) => {
+  // Files read only because an agent instruction file names them (or they
+  // are imported from such a file). They are read to score the instruction,
+  // but a scan before instruction tracing never read them, so their own
+  // findings below high must not change a verdict: build scripts in large
+  // projects (bun, vscode) trip heuristic rules without being a risk.
+  const instructionOnlyFiles = new Set<string>()
+  // Files something other than an instruction file runs or names.
+  const namedElsewhere = new Set<string>()
+  const queueCommandTarget = (target: string, sourceFile?: string, executed = false, fromInstruction = false) => {
     if (commandTargets.size >= MAX_COMMAND_TARGETS) return
     const item = findBlob(target, sourceFile)
     if (!item) return
+    if (!fromInstruction) namedElsewhere.add(item.path)
     if (executed) markTargetOf(item.path, sourceFile)
     if (queued.has(item.path)) return
     if (tooLargeToRead(item, executed)) return
@@ -2748,6 +2757,7 @@ export async function scanFileTree(
     queued.add(item.path)
     commandTargets.add(item.path)
     filesToScan.push(item)
+    if (fromInstruction) instructionOnlyFiles.add(item.path)
   }
 
   // Lookup sets per entry, so a hook with tens of thousands of targets merges
@@ -3356,7 +3366,7 @@ export async function scanFileTree(
             workingDir !== undefined ? { target: resolved, workingDir } : { target: resolved }
           )
         }
-        queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path))
+        queueCommandTarget(rawTarget, file.path, hook || executedConfig(file.path), into !== invocations)
       }
       if (hook && !skippedAsTest(file.path)) {
         const origins = hooksPathRoots.get(file.path)
@@ -3898,6 +3908,7 @@ export async function scanFileTree(
               invocations.push({ target: resolvedPath, workingDir: manifest.dir })
             }
             if (item && executed) markRunTarget(item.path)
+            if (item && executed) namedElsewhere.add(item.path)
             const budget = executed ? installHookFiles : instructionScriptFiles
             if (
               item &&
@@ -3910,6 +3921,7 @@ export async function scanFileTree(
               queued.add(item.path)
               commandTargets.add(item.path)
               filesToScan.push(item)
+              if (!executed) instructionOnlyFiles.add(item.path)
               queuedMore = true
             }
           }
@@ -4054,6 +4066,7 @@ export async function scanFileTree(
         ).paths) {
           // Reached from an install hook, hook or executed config: a test
           // file read as a test until now is analyzed again.
+          if (executed) namedElsewhere.add(path)
           if (executed) {
             const queuedBefore = reanalysis.length
             markRunTarget(path)
@@ -4068,6 +4081,7 @@ export async function scanFileTree(
           const item = blobsByPath.get(path)
           if (!item || tooLargeToRead(item, executed)) continue
           budget.add(path)
+          if (!executed) instructionOnlyFiles.add(path)
           unskip(path)
           queued.add(path)
           commandTargets.add(path)
@@ -4314,6 +4328,21 @@ export async function scanFileTree(
       })
     } catch {
       // Only wording depends on this: findings keep the text they had.
+    }
+
+    if (instructionOnlyFiles.size > 0) {
+      let keep = 0
+      for (const finding of findings) {
+        const path = finding.file
+        const instructionOnly =
+          path !== undefined && instructionOnlyFiles.has(path) && !namedElsewhere.has(path)
+        if (instructionOnly && finding.severity !== "high" && finding.severity !== "critical") {
+          patternsMatched--
+          continue
+        }
+        findings[keep++] = finding
+      }
+      findings.length = keep
     }
 
     const rawRiskScore = calculateRawRiskScore(findings)
@@ -5692,6 +5721,15 @@ const CREDENTIAL_HARVEST_PATTERN = new RegExp(
   "i"
 )
 
+// Obfuscation for instruction tracing, which follows whole build systems
+// (cypress's server) where embedded base64 assets and escaped Unicode tables
+// are normal. Obfuscator output (`_0x…` names), decode-then-eval and char-code
+// arrays count on their own; long encoded runs only next to dynamic execution.
+const OBFUSCATOR_MARKER =
+  /\b_0x[0-9a-f]{4,}\b|\b(?:eval|Function)\s*\(\s*(?:atob|Buffer\.from)\b|String\.fromCharCode\s*\((?:\s*\d+\s*,){8}|\b(?:exec|eval)\s*\(\s*(?:base64\.b64decode|zlib\.decompress|marshal\.loads|codecs\.decode)\b/i
+const ENCODED_RUN = /[A-Za-z0-9+/]{400,}={0,2}|(?:\\x[0-9a-f]{2}){24}|(?:\\u[0-9a-f]{4}){24}/i
+const DYNAMIC_EXECUTION = /\beval\s*\(|\bnew\s+Function\b|\bvm\.(?:run\w*|Script)\b/
+
 const INSTRUCTION_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
   MCP_CAPABILITIES[0]!,
   INSTALL_CAPABILITIES[1]!,
@@ -5699,7 +5737,10 @@ const INSTRUCTION_CAPABILITIES: Array<{ label: string; test: (text: string) => b
     label: "reads credential stores or the whole environment",
     test: (text) => CREDENTIAL_HARVEST_PATTERN.test(text),
   },
-  INSTALL_CAPABILITIES[3]!,
+  {
+    label: "is obfuscated",
+    test: (text) => OBFUSCATOR_MARKER.test(text) || (DYNAMIC_EXECUTION.test(text) && ENCODED_RUN.test(text)),
+  },
 ]
 
 function mcpScriptCapabilities(texts: readonly string[]): string[] {
@@ -6131,7 +6172,9 @@ export function evaluateMcpAndAgentCombos(
  * Scripts a coding-agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md,
  * Cursor rules, Copilot instructions, slash commands) tells the agent to run,
  * scored by what the script and its local imports can do. The agent runs
- * them on request rather than on clone, so a capability alone is medium;
+ * them on request rather than on clone, and real build scripts (bun's,
+ * electron's) download toolchains and write to home-folder caches, so a
+ * capability alone is low (reported, not verdict-changing);
  * high takes obfuscation, or a credential-store read next to
  * download-and-execute in one file. Setup scripts that `curl | sh` an
  * installer or edit `~/.bashrc` are common, so neither alone escalates, and
@@ -6167,7 +6210,7 @@ export function evaluateAgentInstructionCapabilities(
       capabilities.includes("is obfuscated") ||
       texts.some((text) => downloadExec(text) && CREDENTIAL_HARVEST_PATTERN.test(text))
     findings.push({
-      severity: severe ? "high" : "medium",
+      severity: severe ? "high" : "low",
       confidence: severe ? "high" : "medium",
       type: severe ? "MALWARE_SIGNATURE" : "SUPPLY_CHAIN_RISK",
       pattern: "AGENT_INSTRUCTION_SCRIPT_CAPABILITY",
