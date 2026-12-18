@@ -284,6 +284,64 @@ function configRuleScope(
 const INSTRUCTION_CONFIG =
   /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL)\.md$|(?:^|\/)\.(?:cursorrules|windsurfrules|clinerules)$|(?:^|\/)\.(?:cursor|windsurf)\/rules\/|(?:^|\/)\.claude\/(?:commands|agents|skills)\/|^\.github\/(?:copilot-instructions\.md$|(?:instructions|prompts)\/)/
 const INSTRUCTION_CONFIG_CI = new RegExp(INSTRUCTION_CONFIG.source, "i")
+const SKILL_FILE = /(?:^|\/)SKILL\.md$/i
+
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
+// Shell prompts copied with a command: `$ ./x.sh`, `% npm run setup`, `> pnpm dev`.
+// (Not `#`: in a shell block that starts a comment.)
+const SHELL_PROMPT = /^\s*(?:[$%>❯]|PS>)\s+/
+// What `./path` can run directly. Docs name source files the same way
+// (`./src/config.ts`), so other extensions are references, not commands.
+const DIRECT_SCRIPT_PATH = /(?:^|\/)(?:[^/.]+|[^/]+\.(?:sh|bash|zsh|ksh|command|py|rb|pl|ps1|bat|cmd))$/i
+const INLINE_CODE = /(`+)([^`\n]+?)\1(?!`)/g
+// `npm run setup` written as plain prose ("then npm run setup") still names a
+// script; only the explicit `run` form, so "use yarn workspaces" names nothing.
+const PROSE_PACKAGE_RUN = /\b(?:npm|pnpm|yarn|bun)[ \t]+run(?:-script)?[ \t]+[A-Za-z0-9@:._/-]+/g
+
+/**
+ * The commands a Markdown instruction file shows: fenced code block lines
+ * (shell prompts dropped), inline code spans, and `npm run <script>` in prose,
+ * one per line. What a coding agent would type when told to follow the file.
+ */
+export function instructionCommandText(content: string): string {
+  const lines: string[] = []
+  let fence: string | null = null
+  for (const line of content.split(/\r?\n/)) {
+    if (fence !== null) {
+      const close = line.match(FENCE_OPEN)
+      if (close && close[1]![0] === fence[0] && close[1]!.length >= fence.length && line.slice(close[0].length).trim() === "") {
+        fence = null
+        continue
+      }
+      lines.push(line.replace(SHELL_PROMPT, ""))
+      continue
+    }
+    const open = line.match(FENCE_OPEN)
+    if (open) {
+      fence = open[1]!
+      continue
+    }
+    for (const match of line.matchAll(INLINE_CODE)) lines.push(match[2]!.trim().replace(SHELL_PROMPT, ""))
+    const prose = line.replace(INLINE_CODE, " ")
+    for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(match[0])
+  }
+  return lines.join("\n")
+}
+
+/**
+ * `./path` scripts run directly in instruction-file commands, resolved from
+ * `base`. Interpreter forms (`bash x.sh`, `node x.js`) are already taken by
+ * `extractCommandTargets`.
+ */
+export function extractInstructionScriptTargets(commands: string, base: string): string[] {
+  const targets = new Set<string>()
+  for (const match of commands.matchAll(SHELL_RELATIVE_SCRIPT)) {
+    if (!DIRECT_SCRIPT_PATH.test(match[1]!)) continue
+    const path = resolveRepoPath(base, match[1]!)
+    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+  }
+  return [...targets]
+}
 const README_CONFIG = /(?:^|\/)README(?:\.md|\.txt|\.rst)?$/i
 
 /**
@@ -2462,6 +2520,12 @@ export async function scanFileTree(
   // Hooks in a folder core.hooksPath named, local/included/bare Git configs,
   // `.git` gitfiles, and npm 12 extension-file targets are executed configs
   // too, which their paths alone cannot always say.
+  const instructionFile = (matchPath: string) =>
+    matchesAtProjectRoot(
+      matchPath,
+      projectRoots.caseInsensitive ? INSTRUCTION_CONFIG_CI : INSTRUCTION_CONFIG,
+      projectRoots
+    )
   const executedConfig = (path: string) =>
     isExecutedConfigWithIndex(path, projectRoots) ||
     isGitHook(path) ||
@@ -2486,6 +2550,10 @@ export async function scanFileTree(
   const gitHookEntries: LocalScriptEntry[] = []
   const gitConfigEntries: LocalScriptEntry[] = []
   const gitHookScriptRefs: Array<{ sourceFile: string; refs: PackageScriptRef[] }> = []
+  // Scripts that coding-agent instruction files (CLAUDE.md, AGENTS.md,
+  // SKILL.md, Cursor rules, Copilot instructions) tell the agent to run.
+  const agentInstructionEntries: LocalScriptEntry[] = []
+  const agentInstructionScriptRefs: Array<{ sourceFile: string; refs: PackageScriptRef[]; workingDirs: string[] }> = []
   interface RootPackageManifest {
     manifestPath: string
     dir: string
@@ -3204,6 +3272,35 @@ export async function scanFileTree(
         for (const target of extractCommandTargets(content, fileMatchPath, false, base)) {
           addResolvedTarget(target, base)
         }
+        if (instructionFile(fileMatchPath)) {
+          // Commands an agent is told to run: `./scripts/init.sh` and
+          // `npm run setup` in code spans and blocks, which the prose
+          // extraction above doesn't take as commands.
+          const commands = instructionCommandText(content)
+          const dirs = [base]
+          // A skill's own scripts are named relative to its folder.
+          const ownDir = file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : ""
+          if (SKILL_FILE.test(fileMatchPath) && ownDir !== base) dirs.push(ownDir)
+          for (const dir of dirs) {
+            const fromCommands = new Set(extractInstructionScriptTargets(commands, dir))
+            if (dir !== base) {
+              for (const target of extractCommandTargets(content, fileMatchPath, false, dir)) fromCommands.add(target)
+            }
+            for (const target of fromCommands) {
+              // Only the skill folder's own scripts: a path that is not
+              // there was meant from the project root.
+              if (dir !== base && !findBlob(target)) continue
+              addResolvedTarget(target, dir)
+            }
+          }
+          const refs = parsePackageScriptRefs(commands)
+          if (refs.length > 0 && !skippedAsTest(file.path)) {
+            agentInstructionScriptRefs.push({ sourceFile: file.path, refs, workingDirs: [base] })
+          }
+          if (invocations.length > 0 && !skippedAsTest(file.path)) {
+            mergeLocalScriptEntry(agentInstructionEntries, file.path, invocations)
+          }
+        }
       }
       if (!skippedAsTest(file.path)) {
         if (hook) {
@@ -3651,7 +3748,56 @@ export async function scanFileTree(
       return []
     }
 
-    if (gitHookScriptRefs.length > 0 && rootPackageManifests.size > 0) {
+    // `npm run <script>` from a hook or instruction file: the files the
+    // script (and the scripts it runs) invokes, from each manifest that
+    // serves one of `candidateRoots`. `executed`: runs without being asked.
+    const resolvePackageScriptRefs = async (
+      sourceFile: string,
+      refs: readonly PackageScriptRef[],
+      candidateRoots: ReadonlySet<string>,
+      executed: boolean
+    ): Promise<{ invocations: LocalScriptInvocation[]; queuedMore: boolean }> => {
+      const matchingManifests = new Map<string, RootPackageManifest>()
+      for (const workingDir of candidateRoots) {
+        for (const manifest of resolveManifestsForWorkingDir(workingDir)) {
+          matchingManifests.set(manifest.manifestPath, manifest)
+        }
+      }
+      const invocations: LocalScriptInvocation[] = []
+      const seenInv = new Set<string>()
+      let queuedMore = false
+      for (const manifest of matchingManifests.values()) {
+        for (const cmd of packageScriptCommands(packageScriptNames(refs, manifest.scripts), manifest.scripts)) {
+          await prepareScriptTargets(cmd, manifest.manifestPath, manifest.dir)
+          for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
+            const item = findBlob(target, sourceFile)
+            const resolvedPath = item ? item.path : target
+            const key = `${manifest.dir}\0${resolvedPath}`
+            if (!seenInv.has(key)) {
+              seenInv.add(key)
+              invocations.push({ target: resolvedPath, workingDir: manifest.dir })
+            }
+            if (item && executed) markRunTarget(item.path)
+            if (
+              item &&
+              !queued.has(item.path) &&
+              installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
+              !tooLargeToRead(item, executed)
+            ) {
+              installHookFiles.add(item.path)
+              unskip(item.path)
+              queued.add(item.path)
+              commandTargets.add(item.path)
+              filesToScan.push(item)
+              queuedMore = true
+            }
+          }
+        }
+      }
+      return { invocations, queuedMore }
+    }
+
+    if ((gitHookScriptRefs.length > 0 || agentInstructionScriptRefs.length > 0) && rootPackageManifests.size > 0) {
       let queuedScriptTargets = false
       for (const ref of gitHookScriptRefs) {
         const candidateRoots = new Set<string>()
@@ -3663,46 +3809,16 @@ export async function scanFileTree(
           for (const originRoot of origins) candidateRoots.add(originRoot)
         }
         if (candidateRoots.size === 0) candidateRoots.add("")
-
-        const matchingManifests = new Map<string, RootPackageManifest>()
-        for (const workingDir of candidateRoots) {
-          for (const manifest of resolveManifestsForWorkingDir(workingDir)) {
-            matchingManifests.set(manifest.manifestPath, manifest)
-          }
-        }
-
-        const resolvedInvocations: LocalScriptInvocation[] = []
-        const seenInv = new Set<string>()
-        for (const manifest of matchingManifests.values()) {
-          for (const cmd of packageScriptCommands(packageScriptNames(ref.refs, manifest.scripts), manifest.scripts)) {
-            await prepareScriptTargets(cmd, manifest.manifestPath, manifest.dir)
-            for (const target of resolveScriptTargets(cmd, manifest.manifestPath, manifest.dir)) {
-              const item = findBlob(target, ref.sourceFile)
-              const resolvedPath = item ? item.path : target
-              const key = `${manifest.dir}\0${resolvedPath}`
-              if (!seenInv.has(key)) {
-                seenInv.add(key)
-                resolvedInvocations.push({ target: resolvedPath, workingDir: manifest.dir })
-              }
-              if (item) markRunTarget(item.path)
-              if (
-                item &&
-                !queued.has(item.path) &&
-                installHookFiles.size < MAX_INSTALL_HOOK_FILES &&
-                !tooLargeToRead(item, true)
-              ) {
-                installHookFiles.add(item.path)
-                unskip(item.path)
-                queued.add(item.path)
-                commandTargets.add(item.path)
-                filesToScan.push(item)
-                queuedScriptTargets = true
-              }
-            }
-          }
-        }
-        if (resolvedInvocations.length === 0) continue
-        mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolvedInvocations)
+        const resolved = await resolvePackageScriptRefs(ref.sourceFile, ref.refs, candidateRoots, true)
+        if (resolved.queuedMore) queuedScriptTargets = true
+        if (resolved.invocations.length === 0) continue
+        mergeLocalScriptEntry(gitHookEntries, ref.sourceFile, resolved.invocations)
+      }
+      for (const ref of agentInstructionScriptRefs) {
+        const resolved = await resolvePackageScriptRefs(ref.sourceFile, ref.refs, new Set(ref.workingDirs), false)
+        if (resolved.queuedMore) queuedScriptTargets = true
+        if (resolved.invocations.length === 0) continue
+        mergeLocalScriptEntry(agentInstructionEntries, ref.sourceFile, resolved.invocations)
       }
       if (cursor < filesToScan.length || queuedScriptTargets || reanalysis.length > 0 || pendingHookOrigins.size > 0 || pendingTreeRootHooks.size > 0) await drainQueue()
     }
@@ -3719,7 +3835,8 @@ export async function scanFileTree(
       gitHookEntries.length > 0 ||
       gitConfigEntries.length > 0 ||
       npmExtensionFiles.size > 0 ||
-      mcpLocalScriptEntries.length > 0
+      mcpLocalScriptEntries.length > 0 ||
+      agentInstructionEntries.length > 0
     const dirOfPath = (path: string) =>
       path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""
     const closureGroups = (): LocalScriptInvocation[][] => [
@@ -3737,6 +3854,7 @@ export async function scanFileTree(
       ...mcpLocalScriptEntries.map((entry) =>
         entryInvocations(entry, [defaultConfigBaseDir(entry.sourceFile, projectRoots.caseInsensitive)])
       ),
+      ...agentInstructionEntries.map((entry) => entryInvocations(entry)),
     ]
     const resolveBlobPathSilently = (path: string): string | undefined => {
       const direct = blobsByPath.get(path)
@@ -3882,6 +4000,17 @@ export async function scanFileTree(
     )
     findings.push(...mcpComboFindings)
     patternsMatched += mcpComboFindings.length
+
+    const instructionFindings = evaluateAgentInstructionCapabilities(
+      agentInstructionEntries,
+      scannedContent,
+      blobExists,
+      resolveBlobPathSilently,
+      projectRoots,
+      scriptParseCache
+    )
+    findings.push(...instructionFindings)
+    patternsMatched += instructionFindings.length
 
     if (options.osvFeed) {
       const alreadyFlagged = new Set(
@@ -5411,6 +5540,23 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
   )
 }
 
+// Credential reads that aren't an API client using its own token: dumping the
+// whole environment, or reading key, cloud, registry, wallet and browser
+// stores. Scripts an agent is told to run (`fetch-data` with GITHUB_TOKEN)
+// read named tokens all the time.
+const CREDENTIAL_HARVEST_PATTERN =
+  /JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|\.npmrc\b|\.ssh[\\/]|\bid_(?:rsa|ed25519)\b|\.aws[\\/]|\.docker[\\/]config|trufflehog|find-(?:generic|internet)-password|Login Data|\bwallet\.dat\b/i
+
+const INSTRUCTION_CAPABILITIES: Array<{ label: string; test: (text: string) => boolean }> = [
+  MCP_CAPABILITIES[0]!,
+  INSTALL_CAPABILITIES[1]!,
+  {
+    label: "reads credential stores or the whole environment",
+    test: (text) => CREDENTIAL_HARVEST_PATTERN.test(text),
+  },
+  INSTALL_CAPABILITIES[3]!,
+]
+
 function mcpScriptCapabilities(texts: readonly string[]): string[] {
   return MCP_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
     ({ label }) => label
@@ -5833,6 +5979,60 @@ export function evaluateMcpAndAgentCombos(
     }
   }
 
+  return findings
+}
+
+/**
+ * Scripts a coding-agent instruction file (CLAUDE.md, AGENTS.md, SKILL.md,
+ * Cursor rules, Copilot instructions, slash commands) tells the agent to run,
+ * scored by what the script and its local imports can do. The agent runs
+ * them on request rather than on clone, so a capability alone is medium;
+ * high takes obfuscation, or a credential-store read next to
+ * download-and-execute in one file. Setup scripts that `curl | sh` an
+ * installer or edit `~/.bashrc` are common, so neither alone escalates, and
+ * reading a named token (`GITHUB_TOKEN`) is not a capability here at all.
+ */
+export function evaluateAgentInstructionCapabilities(
+  entries: readonly LocalScriptEntry[],
+  contents: ReadonlyMap<string, string>,
+  inRepository: (path: string) => boolean,
+  resolvePath?: (path: string) => string | undefined,
+  projectRoots?: ProjectRootIndex | readonly string[],
+  parseCache?: Map<string, ParsedScriptRefs>
+): GitHubFinding[] {
+  const findings: GitHubFinding[] = []
+  for (const entry of entries) {
+    const files = localScriptClosureInvocations(
+      entryInvocations(entry),
+      contents,
+      inRepository,
+      resolvePath,
+      projectRoots,
+      parseCache
+    ).paths
+    const readable = files.filter((path) => contents.has(path))
+    if (readable.length === 0) continue
+    const texts = readable.map((path) => textForCapabilities(path, contents.get(path)!))
+    const capabilities = INSTRUCTION_CAPABILITIES.filter(({ test }) => texts.some((text) => test(text))).map(
+      ({ label }) => label
+    )
+    if (capabilities.length === 0) continue
+    const downloadExec = MCP_CAPABILITIES[0]!.test
+    const severe =
+      capabilities.includes("is obfuscated") ||
+      texts.some((text) => downloadExec(text) && CREDENTIAL_HARVEST_PATTERN.test(text))
+    findings.push({
+      severity: severe ? "high" : "medium",
+      confidence: severe ? "high" : "medium",
+      type: severe ? "MALWARE_SIGNATURE" : "SUPPLY_CHAIN_RISK",
+      pattern: "AGENT_INSTRUCTION_SCRIPT_CAPABILITY",
+      file: entry.sourceFile,
+      files: readable,
+      description: `Agent instruction file tells the coding agent to run a local script (${entry.targets.join(", ")}) that ${capabilities.join(", ")}`,
+      codeExplanation:
+        "This committed instruction file asks an AI coding agent to run a repository script. An agent following the file runs it on your machine; the script closure carries dangerous host capabilities.",
+    })
+  }
   return findings
 }
 
