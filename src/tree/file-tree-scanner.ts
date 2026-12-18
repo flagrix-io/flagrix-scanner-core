@@ -288,12 +288,14 @@ const SKILL_FILE = /(?:^|\/)SKILL\.md$/i
 
 // Any indent: fences inside (nested) list items are indented too.
 const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})/
-const INDENTED_CODE = /^(?: {4}|\t)/
-const LIST_ITEM = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S/
+// Marker and the spaces after it; the item's content starts past them.
+const LIST_ITEM = /^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)\S/
 // "Run bash setup.sh" in prose: an imperative with an interpreter and a path.
 const PROSE_INTERPRETER_RUN =
   /\b(?:[Rr]un|[Ee]xecute)[ \t]+((?:ba|z)?sh|node|python3?|bun|deno|tsx|ruby|perl)[ \t]+([\w./-]+)/g
-const NEGATION = /\b(?:not|never|don'?t|do not|avoid|no longer)\b[^.!?]*$/i
+// A negation right before the verb ("don't run", "never ever run"), not one
+// earlier in the sentence ("If not installed, run …").
+const NEGATION = /\b(?:not|never|don['\u2019]?t|avoid|no longer)[ \t]+(?:\w+[ \t]+)?$/i
 // Shell prompts copied with a command: `$ ./x.sh`, `% npm run setup`, `> pnpm dev`.
 // (Not `#`: in a shell block that starts a comment.)
 const SHELL_PROMPT = /^\s*(?:[$%>❯]|PS>)\s+/
@@ -363,8 +365,9 @@ export function instructionCommandText(content: string): string {
   let fence: string | null = null
   let previousBlank = true
   let inIndentedBlock = false
-  // Inside a list item, indented lines continue the item's paragraph.
-  let inList = false
+  // Column where the current list item's content starts, or -1 outside a
+  // list. Code inside an item is indented relative to it, CommonMark style.
+  let listIndent = -1
   for (const line of content.split(/\r?\n/)) {
     if (fence !== null) {
       const close = line.match(FENCE_OPEN)
@@ -377,21 +380,27 @@ export function instructionCommandText(content: string): string {
       continue
     }
     const blank = line.trim() === ""
-    const indented = !blank && INDENTED_CODE.test(line)
-    // An indented code block starts after a blank line and runs until a
-    // non-blank line that isn't indented.
-    if (indented && !inList && (previousBlank || inIndentedBlock) && !FENCE_OPEN.test(line)) {
+    const indent = blank ? 0 : leadingColumns(line)
+    const base = listIndent >= 0 ? listIndent : 0
+    // An indented code block (4 columns past its container) starts after a
+    // blank line and runs until a line indented less.
+    if (!blank && indent >= base + 4 && (previousBlank || inIndentedBlock)) {
       inIndentedBlock = true
-      pushCode(line.replace(INDENTED_CODE, ""))
+      pushCode(line.trimStart())
       previousBlank = false
       continue
     }
     if (!blank) inIndentedBlock = false
-    if (LIST_ITEM.test(line)) inList = true
-    else if (!blank && !indented) inList = false
+    const item = LIST_ITEM.exec(line)
+    if (item) listIndent = columnsOf(item[1]!)
+    // Less indented after a blank line ends the list; without one it is a
+    // lazy continuation of the item's paragraph.
+    else if (!blank && listIndent >= 0 && indent < listIndent && previousBlank) listIndent = -1
     previousBlank = blank
+    if (blank) continue
+    // A fence opens at most 3 columns past its container's content.
     const open = line.match(FENCE_OPEN)
-    if (open) {
+    if (open && indent - (item ? 0 : base) <= 3) {
       fence = open[1]!
       continue
     }
@@ -400,12 +409,25 @@ export function instructionCommandText(content: string): string {
     // `npm run setup.` at the end of a sentence names `setup`.
     for (const match of prose.matchAll(PROSE_PACKAGE_RUN)) lines.push(trimSentencePunctuation(match[0]))
     for (const match of prose.matchAll(PROSE_INTERPRETER_RUN)) {
-      const before = prose.slice(Math.max(0, match.index! - 24), match.index!)
+      const before = prose.slice(Math.max(0, match.index! - 40), match.index!)
       if (NEGATION.test(before)) continue
       lines.push(`${match[1]} ${trimSentencePunctuation(match[2]!)}`)
     }
   }
   return lines.join("\n")
+}
+
+/** Width of leading whitespace, tabs to the next multiple of 4. */
+function columnsOf(text: string): number {
+  let column = 0
+  for (const ch of text) column = ch === "\t" ? column + 4 - (column % 4) : column + 1
+  return column
+}
+
+function leadingColumns(line: string): number {
+  let end = 0
+  while (end < line.length && (line[end] === " " || line[end] === "\t")) end++
+  return columnsOf(line.slice(0, end))
 }
 
 function trimSentencePunctuation(text: string): string {
@@ -5660,8 +5682,10 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
 // `cat > ~/.npmrc <<EOF` and `cp template ~/.npmrc` are setup, not theft.
 const CREDENTIAL_HARVEST_PATTERN = new RegExp(
   String.raw`JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|find-(?:generic|internet)-password|` +
-    String.raw`(?:\b(?:cat|base64|xxd|tar|zip)[ \t]+[^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
-    String.raw`(?:\.npmrc\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.ssh[\\/]?(?=[\s"'\x60)]|$)|\.aws[\\/]credentials|\.docker[\\/]config|Login Data|\bwallet\.dat\b)`,
+    String.raw`(?:\b(?:cat|base64|xxd|tar|zip)[ \t][^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
+    // The file itself, not `id_rsa.pub`, `id_rsa-cert.pub` or `.npmrc.example`.
+    String.raw`(?:\.npmrc|\bid_(?:rsa|ed25519|ecdsa|dsa)|\.ssh[\\/]?|\.aws[\\/]credentials|\.docker[\\/]config(?:\.json)?|Login Data|\bwallet\.dat)` +
+    String.raw`(?=[\s"'\x60)\]},;|&<>]|$)`,
   "i"
 )
 
