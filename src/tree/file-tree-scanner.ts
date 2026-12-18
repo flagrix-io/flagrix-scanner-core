@@ -5682,9 +5682,12 @@ export function installHookCapabilities(texts: readonly string[]): string[] {
 // `cat > ~/.npmrc <<EOF` and `cp template ~/.npmrc` are setup, not theft.
 const CREDENTIAL_HARVEST_PATTERN = new RegExp(
   String.raw`JSON\.stringify\s*\(\s*process\.env\s*\)|Object\.(?:keys|entries|values)\s*\(\s*process\.env\s*\)|\bos\.environ\s*(?:\)|\.copy|\.items)|find-(?:generic|internet)-password|` +
-    String.raw`(?:\b(?:cat|base64|xxd|tar|zip)[ \t][^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
+    // `tar` only when creating or appending (`tar czf out.tgz ~/.ssh`), not
+    // extracting into a folder (`tar -xf keys.tar -C ~/.ssh`).
+    String.raw`(?:(?:\b(?:cat|base64|xxd|zip)|\btar[ \t]+(?!-C\b|-{0,2}[a-z]*x)-{0,2}[a-z]*[cr][a-z]*)[ \t][^\n|;&<>]{0,200}?|\b(?:readFile\w*|createReadStream|read_text|read_bytes|Get-Content)\b[^\n]{0,120}?|\bopen\s*\([^\n)]{0,120}?)` +
     // The file itself, not `id_rsa.pub`, `id_rsa-cert.pub` or `.npmrc.example`.
-    String.raw`(?:\.npmrc|\bid_(?:rsa|ed25519|ecdsa|dsa)|\.ssh[\\/]?|\.aws[\\/]credentials|\.docker[\\/]config(?:\.json)?|Login Data|\bwallet\.dat)` +
+    // ...and a name of its own: `config/project.npmrc` is not `.npmrc`.
+    String.raw`(?:(?<=^|[\s"'\x60/=(~])(?:\.npmrc|\.ssh[\\/]?|\.aws[\\/]credentials|\.docker[\\/]config(?:\.json)?)|\bid_(?:rsa|ed25519|ecdsa|dsa)|Login Data|\bwallet\.dat)` +
     String.raw`(?=[\s"'\x60)\]},;|&<>]|$)`,
   "i"
 )
