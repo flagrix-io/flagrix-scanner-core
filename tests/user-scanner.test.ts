@@ -15,6 +15,7 @@ import type { GitHubUserFeatures } from "../src/types/index"
 function makeFeatures(overrides: Partial<GitHubUserFeatures> = {}): GitHubUserFeatures {
   return {
     username: "octocat",
+    accountType: "user",
     accountAgeDays: 800,
     followers: 20,
     following: 15,
@@ -27,8 +28,16 @@ function makeFeatures(overrides: Partial<GitHubUserFeatures> = {}): GitHubUserFe
     isProfileComplete: true,
     hasCompany: true,
     hasBio: true,
-    recentEventCount: 5,
     veryRecentEventCount: 2,
+    activity: {
+      status: "active",
+      source: "user",
+      windowDays: 30,
+      eventCount: 2,
+      eventCountIsMinimum: false,
+      description: "2 public events in the last 30 days"
+    },
+    repositoryPushes: { latestPushedAt: null, windowDays: 30, reposPushedInWindow: 0, description: "" },
     profileUrl: "https://github.com/octocat",
     scannedAt: "2026-07-04T00:00:00.000Z",
     ...overrides
@@ -58,7 +67,7 @@ function legacyScore(f: GitHubUserFeatures): {
   if (f.followerFollowingRatio > 10 && f.following > 10) add("HIGH_FOLLOWING_RATIO", 0.2)
   if (!f.hasProfilePhoto) add("NO_PROFILE_PHOTO", 0.15)
   if (!f.isProfileComplete) add("INCOMPLETE_PROFILE", 0.1)
-  if (f.recentEventCount === 0) add("NO_RECENT_ACTIVITY", 0.15)
+  if (f.veryRecentEventCount === 0) add("NO_RECENT_ACTIVITY", 0.15)
 
   if (f.accountAgeDays >= 1095) add("VERY_ESTABLISHED", -0.25)
   else if (f.accountAgeDays >= 365) add("ESTABLISHED_ACCOUNT", -0.15)
@@ -70,7 +79,7 @@ function legacyScore(f: GitHubUserFeatures): {
   else if (f.ownedReposCount >= 10) add("ACTIVE_CONTRIBUTOR", -0.2)
 
   if (f.totalStars >= 50) add("HAS_POPULAR_REPOS", -0.2)
-  if (f.veryRecentEventCount > 0) add("CONSISTENT_ACTIVITY", -0.15)
+  if ((f.veryRecentEventCount ?? 0) > 0) add("CONSISTENT_ACTIVITY", -0.15)
 
   const riskScore = Math.max(0, Math.min(1, s))
   const riskLevel = riskScore >= 0.7 ? "high" : riskScore >= 0.4 ? "medium" : "low"
@@ -88,8 +97,8 @@ describe("scoreUserProfile — equivalence with legacy logic", () => {
     { followers: 300, following: 5 }
   ]
   const flags = [
-    { hasProfilePhoto: true, isProfileComplete: true, totalStars: 0, recentEventCount: 5, veryRecentEventCount: 2 },
-    { hasProfilePhoto: false, isProfileComplete: false, totalStars: 80, recentEventCount: 0, veryRecentEventCount: 0 }
+    { hasProfilePhoto: true, isProfileComplete: true, totalStars: 0, veryRecentEventCount: 2 },
+    { hasProfilePhoto: false, isProfileComplete: false, totalStars: 80, veryRecentEventCount: 0 }
   ]
 
   let n = 0
@@ -136,7 +145,6 @@ describe("scoreUserProfile — behavior", () => {
       hasProfilePhoto: false,
       isProfileComplete: false,
       totalStars: 0,
-      recentEventCount: 0,
       veryRecentEventCount: 0
     })
     const r = scoreUserProfile(features)

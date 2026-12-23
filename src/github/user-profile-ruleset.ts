@@ -79,9 +79,9 @@ export const DEFAULT_USER_PROFILE_RULES: UserProfileRuleset = {
     {
       id: "NO_RECENT_ACTIVITY",
       name: "No Recent Activity",
-      description: "No activity in last 90 days",
+      description: "No public events in the last 30 days",
       weight: 0.15,
-      condition: { field: "recentEventCount", operator: "eq", value: 0 }
+      condition: { field: "veryRecentEventCount", operator: "eq", value: 0 }
     }
   ],
   trustSignals: [
@@ -140,7 +140,7 @@ export const DEFAULT_USER_PROFILE_RULES: UserProfileRuleset = {
     {
       id: "CONSISTENT_ACTIVITY",
       name: "Consistent Recent Activity",
-      description: "{veryRecentEventCount} events in last 30 days",
+      description: "Public events in the last 30 days: {veryRecentEventCount}",
       weight: -0.15,
       condition: { field: "veryRecentEventCount", operator: "gt", value: 0 }
     }
@@ -149,7 +149,7 @@ export const DEFAULT_USER_PROFILE_RULES: UserProfileRuleset = {
     mediumMinScore: 0.4,
     highMinScore: 0.7,
     recommendations: {
-      low: "Profile appears legitimate. Standard caution advised for any collaboration requests.",
+      low: "Low estimated risk from public profile data. Standard caution still applies to any collaboration request.",
       medium:
         "Moderate risk. Review profile carefully. Check repository quality and recent activity before accepting collaboration.",
       high: "High risk profile. Exercise extreme caution. Verify identity through other channels before trusting any collaboration requests."

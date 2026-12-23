@@ -117,7 +117,7 @@ The feed is matched locally: dependency names never leave the device. A hit is a
 
 Scans are pinned: the branch is resolved to a commit SHA up front and every file is read at that SHA, so a push mid-scan (or between scan and clone) can't invalidate the verdict silently — compare `commitSha` against the head you actually check out.
 
-Also exported: `scanFileTree` (the scanner `scanGitHubRepo` runs on, for any file tree, offline by default), `scanGitHubUser` (profile authenticity scoring), and the shared risk-calculation utilities. See [src/index.ts](src/index.ts) for the full API.
+Also exported: `scanFileTree` (the scanner `scanGitHubRepo` runs on, for any file tree, offline by default), `scanGitHubUser` (profile authenticity scoring, see [Profile activity](#profile-activity)), and the shared risk-calculation utilities. See [src/index.ts](src/index.ts) for the full API.
 
 ### Scanning arbitrary file trees (`scanFileTree`)
 
@@ -141,6 +141,14 @@ Archive, tree and local scans leave out any entry or symlink whose path is over 
 When a project sits inside a subfolder (such as an archive with a loose `README.md` next to `proj/`, or an unpacked parent directory), pass `projectRoots: ["proj"]` using `/` separators. Root-only checks — npm 12 `.npm-extension.{mjs,cjs}`, root `package.json` scripts run by git hooks, `.github/` configs, read priority, root `.git` redirects, and `isExecutedConfig` — then also apply under that folder. Every path keeps its real location, so relative `../` references still resolve. Archive scans (`source.kind: "archive"`) ignore case and Windows trailing dots/spaces in each root and leaf name. `planTreeSelection(entries, mode, { projectRoots, caseInsensitiveRoots })`, `isConfigFile(path, projectRoots, options)`, and `isExecutedConfig(path, projectRoots, options)` accept the same matching options.
 
 The package also ships standalone `scoreLinkedInProfile` and `scanPdfBytes` / `scanPdfFromUrl` scanners. These aren't wired into the current Flagrix extension (which is GitHub-only) or backed by rules in flagrix-detection-rules — they're available for anyone building on the library, but should be treated as unmaintained until that changes.
+
+### Profile activity
+
+`scanGitHubUser` makes three requests: the account, its repositories and its public events. Organizations have their own events feed (`/orgs/{org}/events`), and skip the checks that describe a person: followers, profile photo, profile completeness and personal repository output.
+
+- `activity` covers public events from the last 30 days, which is all [GitHub's feed](https://docs.github.com/en/rest/activity/events) holds. If the feed can't be read, `status` is `unknown` and activity neither adds nor removes risk.
+- `repositoryPushes` reports pushes to the account's own public repositories. It isn't scored, because collaborators can push too.
+- `signalSummary` counts the risk signals. Show it beside a low verdict, which can still carry some.
 
 ## GitHub API rate limits
 
