@@ -30,7 +30,7 @@ On top of that cap, it also reads up to **25 editor, agent and CI config files**
 
 Agent instruction files are also traced into the scripts they tell an agent to run (`AGENT_INSTRUCTION_SCRIPT_CAPABILITY`). Commands are taken from fenced and indented code blocks (shell prompts dropped, `#` comment lines ignored; indented paragraphs inside list items are prose), inline code spans, and in prose `npm run <script>` and imperative interpreter commands such as "run bash setup.sh" (not negated ones like "don't run …"): `./path` scripts with a shell, Python, Ruby, Perl, PowerShell or batch extension (or none, like `./bin/dev`), interpreter forms such as `bash scripts/x.sh` or `node scripts/x.js`, and `npm`/`pnpm`/`yarn`/`bun run <script>` resolved through the nearest `package.json` (with `pre`/`post` scripts and the scripts those call). A `SKILL.md` also resolves scripts from its own folder. The scripts and their local imports are scored by what they can do: download and execute code, write outside the project, read credential stores or dump the whole environment (a read of `~/.npmrc`, a private SSH key or the `~/.ssh` folder, `~/.aws/credentials`, Docker config, browser logins or wallets; creating, checking or copying into those files, public keys, and reading one named token such as `GITHUB_TOKEN` do not count), or carry obfuscation. An agent runs these on request rather than on clone, and real build systems (bun's, electron's) download toolchains and write to home-folder caches, so one capability is `low`: reported, but it doesn't move the verdict. Obfuscation (obfuscator `_0x…` names, decode-then-eval, char-code arrays, or long encoded runs next to `eval`/`new Function`; embedded base64 assets alone don't count), or a credential-store read next to download-and-execute in the same file, is `high`. Files read only because an instruction file names them are scored for the instruction, but their own findings below `high` are dropped: no scan before instruction tracing read them, so they must not change a verdict. `README` files are not instruction files and are not traced.
 
-Everything else (other docs, images, data files, oversized blobs) is skipped, and the result says so: `scanSummary.scannedFiles` lists every file that was read, and `scanSummary.skippedFiles` lists what was skipped with a per-file reason (`path-too-long`, `unsupported-type`, `over-file-limit`, `too-large`, `fetch-failed`, `rate-limited`). The list is capped at 500 entries (`skippedCount` is the true total) and ordered by reason, most telling first — `path-too-long`, `rate-limited`, `fetch-failed`, `over-file-limit`, `too-large`, then `unsupported-type` — so the files a budget left out are never crowded off the list by images and lockfiles.
+Everything else (other docs, images, data files, oversized blobs) is skipped, and the result says so: `scanSummary.scannedFiles` lists every file that was read, and `scanSummary.skippedFiles` lists what was skipped with a per-file reason (`path-too-long`, `unsupported-type`, `over-file-limit`, `too-large`, `fetch-failed`, `rate-limited`). The list is capped at 500 entries (`skippedCount` is the true total and `skipCounts` gives uncapped totals by reason) and ordered by reason, most telling first — `path-too-long`, `rate-limited`, `fetch-failed`, `over-file-limit`, `too-large`, then `unsupported-type` — so the files a budget left out are never crowded off the list by images and lockfiles.
 
 ### How much gets read depends on how it is read
 
@@ -157,21 +157,26 @@ requests on certain refusals — and every file that went unread is recorded as
 `rate-limited`. The result then carries `scanSummary.complete: false` and
 `scanSummary.incompleteReason: "rate-limit"`.
 
-**Consumers must qualify the verdict when `complete` is false.** Files that were
-never read cannot clear a repository, so "no findings" over partial coverage is
-not a clean bill of health:
+**Qualify the verdict when coverage is limited.** `complete` describes
+selected reads and oversized executable files. A scan can read every selected
+file and still reach its selection budget. Keep medium and high findings
+visible. Withhold a low-risk score when coverage falls short.
 
 ```ts
 const result = await scanGitHubRepo(repo, { signatures })
-if (!result.scanSummary.complete) {
-  // Coverage fell short — say so instead of showing "safe to clone".
-  console.warn(
-    `Partial scan (${result.scanSummary.incompleteReason}): read ` +
-      `${result.scanSummary.filesScanned} of ` +
-      `${result.scanSummary.filesScanned + result.scanSummary.skippedCount} files.`
-  )
+const s = result.scanSummary
+if (!s.complete || s.treeTruncated || s.skipCounts?.["over-file-limit"] || !s.filesScanned) {
+  const scope = s.treeTruncated
+    ? `${s.filesScanned} files checked, listing truncated`
+    : `${s.filesScanned} of ${s.filesScanned + s.skippedCount} files checked`
+  console.warn("Limited coverage", scope, s.skipCounts)
 }
 ```
+
+`skipCounts` omits zero counts. `unreadExecutedCount` counts all oversized
+executable files even when their names are capped. GitHub results include
+`listedEntries` (including directories) and `listedBytes` when all blob sizes
+are known. Both describe the returned tree. The compressed ZIP size is unknown.
 
 `incompleteReason` is `"fetch-errors"` when individual reads failed for some
 other reason; those do not stop the scan, since one bad response says nothing

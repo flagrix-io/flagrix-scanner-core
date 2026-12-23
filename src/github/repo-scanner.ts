@@ -215,11 +215,11 @@ export async function scanGitHubRepo(
   let tarballFiles: Map<string, Uint8Array> | null = null
   const overBudgetFonts = new Set<string>()
 
+  const treeBytes = tree.tree.reduce(
+    (total, item) => total + (item.type === "blob" ? item.size ?? 0 : 0),
+    0
+  )
   if (options.tarball) {
-    const treeBytes = tree.tree.reduce(
-      (total, item) => total + (item.type === "blob" ? item.size ?? 0 : 0),
-      0
-    )
     if (treeBytes > MAX_TARBALL_TREE_BYTES) {
       readFallbackReason = "too-large"
     } else {
@@ -429,6 +429,9 @@ export async function scanGitHubRepo(
     ...(tokenRejected ? { tokenRejected: true } : {}),
     scanSummary: {
       ...scanSummary,
+      listedEntries: tree.tree.length,
+      ...(tree.tree.every(item => item.type !== "blob" || item.size !== undefined)
+        ? { listedBytes: treeBytes } : {}),
       readMode,
       ...(contentSource ? { contentSource } : {}),
     },

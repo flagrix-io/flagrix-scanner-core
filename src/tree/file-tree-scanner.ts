@@ -2165,7 +2165,7 @@ export function maskExceptInlineScripts(content: string): string {
 type FileRead =
   | { state: "read"; content: string }
   | { state: "rate-limited" }
-  | { state: "failed" }
+  | { state: "failed"; reason?: "over-file-limit" }
 
 async function invokeReader(
   entry: NormalizedTreeEntry,
@@ -2186,7 +2186,7 @@ async function invokeReader(
     }
   }
   if (raw.state === "rate-limited") return { state: "rate-limited" }
-  if (raw.state === "failed") return { state: "failed" }
+  if (raw.state === "failed") return raw
   return {
     state: "read",
     content:
@@ -2231,9 +2231,17 @@ export async function scanFileTree(
   const skippedByReason = new Map<SkipReason, SkippedFile[]>(
     SKIP_LIST_ORDER.map((reason) => [reason, []])
   )
+  // A command or import can pull a skipped path into the queue later,
+  // even when it fell outside the sample. Keep its original reason.
+  const pendingSkips = new Map<string, SkipReason>()
+  const skipCounts: Partial<Record<SkipReason, number>> = {}
   let skippedCount = 0
   const skip = (path: string, reason: SkipReason) => {
     skippedCount++
+    skipCounts[reason] = (skipCounts[reason] ?? 0) + 1
+    if (reason === "unsupported-type" || reason === "over-file-limit" || reason === "too-large") {
+      pendingSkips.set(path, reason)
+    }
     const listed = skippedByReason.get(reason)!
     if (listed.length < MAX_SKIPPED_FILES_LISTED) listed.push({ path, reason })
   }
@@ -2679,13 +2687,13 @@ export async function scanFileTree(
   // crowd out what hooks and executed configs run.
   const instructionScriptFiles = new Set<string>()
   const unskip = (path: string) => {
-    for (const listed of skippedByReason.values()) {
-      const index = listed.findIndex((skipped) => skipped.path === path)
-      if (index !== -1) {
-        listed.splice(index, 1)
-        break
-      }
-    }
+    const reason = pendingSkips.get(path)
+    if (!reason) return
+    pendingSkips.delete(path)
+    const listed = skippedByReason.get(reason)!
+    const index = listed.findIndex((skipped) => skipped.path === path)
+    if (index !== -1) listed.splice(index, 1)
+    if (--skipCounts[reason]! === 0) delete skipCounts[reason]
     skippedCount--
   }
 
@@ -3209,8 +3217,10 @@ export async function scanFileTree(
       return
     }
     if (read.state === "failed") {
-      fetchFailures++
-      skip(file.path, "fetch-failed")
+      // Archive readers can exhaust their retention budget even for a
+      // selected file, including targets discovered after selection.
+      if (read.reason !== "over-file-limit") fetchFailures++
+      skip(file.path, read.reason ?? "fetch-failed")
       if (isGitConfig(file.path) || isGitHook(file.path) || isGitFilePath(file.path) || isGitCommonDir(file.path)) {
         findings.push({
           severity: "high",
@@ -4379,6 +4389,8 @@ export async function scanFileTree(
         skippedFiles: SKIP_LIST_ORDER.flatMap((reason) => skippedByReason.get(reason)!)
           .slice(0, MAX_SKIPPED_FILES_LISTED),
         skippedCount,
+        skipCounts,
+        unreadExecutedCount: unreadExecuted.size,
         treeTruncated,
         readMode,
         ...(options.readFallbackReason ? { readFallbackReason: options.readFallbackReason } : {}),

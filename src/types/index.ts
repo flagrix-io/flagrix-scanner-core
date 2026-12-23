@@ -171,7 +171,7 @@ export type FileTreeReadResult =
   | Uint8Array
   | { state: "read"; content: string | Uint8Array }
   | { state: "rate-limited" }
-  | { state: "failed" }
+  | { state: "failed"; reason?: "over-file-limit" }
   | null
   | undefined
 
@@ -192,6 +192,10 @@ export interface FileTreeScanSummary {
    */
   skippedFiles: SkippedFile[]
   skippedCount: number
+  /** Exact totals before the path lists are capped. Absent on older scans. */
+  skipCounts?: Partial<Record<SkipReason, number>>
+  /** Number of oversized executable files, including those beyond the path list. */
+  unreadExecutedCount?: number
   /** True when the caller's tree listing was partial/truncated. */
   treeTruncated: boolean
   /** How the tree's contents were read (which also reflects the budget applied). */
@@ -317,6 +321,13 @@ export interface GitHubScanResult extends RiskAssessment {
      */
     skippedFiles: SkippedFile[]
     skippedCount: number
+    /** Exact totals before the path lists are capped. Absent on older scans. */
+    skipCounts?: Partial<Record<SkipReason, number>>
+    /** Number of oversized executable files, including those beyond the path list. */
+    unreadExecutedCount?: number
+    /** Returned GitHub entries (including directories) and known blob bytes. Partial when treeTruncated. */
+    listedEntries?: number
+    listedBytes?: number
     /** GitHub returned a partial tree (repo too large for one tree call). */
     treeTruncated: boolean
     /**

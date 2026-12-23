@@ -440,12 +440,28 @@ describe("scan transparency (scanned/skipped tracking)", () => {
     const listed = result.scanSummary.skippedFiles
     expect(listed).toHaveLength(500)
     expect(result.scanSummary.skippedCount).toBe(600 + 5 + 1)
+    expect(result.scanSummary.skipCounts).toEqual({
+      "unsupported-type": 600, "over-file-limit": 5, "too-large": 1
+    })
+    expect(result.scanSummary.listedEntries).toBe(806)
+    expect(result.scanSummary.listedBytes).toBeUndefined()
     expect(listed.slice(0, 6).map((s) => s.reason)).toEqual([
       ...Array(5).fill("over-file-limit"),
       "too-large",
     ])
     expect(listed[5]).toEqual({ path: "src/vendor.js", reason: "too-large" })
     expect(listed.slice(6).every((s) => s.reason === "unsupported-type")).toBe(true)
+  })
+
+  it("includes unsupported blobs when estimating archive size", async () => {
+    const bytes = 300 * 1024 * 1024
+    global.fetch = mockGitHubApi({ "src.js": "1", "data.png": "" }, {
+      "src.js": 1, "data.png": bytes
+    }) as unknown as typeof fetch
+    const result = await scanGitHubRepo(repoInfo, { signatures: EMPTY_SIGNATURES })
+    expect(result.scanSummary).toMatchObject({
+      listedBytes: bytes + 1, listedEntries: 2, complete: true, skipCounts: { "unsupported-type": 1 }
+    })
   })
 
   it("skips oversized blobs with too-large instead of fetching them", async () => {

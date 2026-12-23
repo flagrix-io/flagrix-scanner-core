@@ -3509,3 +3509,46 @@ describe("scanFileTree — crafted paths and long runs", () => {
     }
   }, 60_000)
 })
+
+it("counts the whole selection independently of the 500 listed paths", async () => {
+  const entries = Array.from({ length: 37_727 }, (_, i) => ({
+    path: i < 25 ? `p${i}/README.md` : i < 35 ? `${i}.woff` : i < 2000 ? `${i}.js` : `${i}.png`,
+    size: 10,
+  }))
+  const { scanSummary: summary } = await scanFileTree(entries,
+    async () => ({ state: "read", content: "" }),
+    { budgetMode: "per-file", offline: true, signatures: createTestSignatures() })
+  expect(summary.filesScanned).toBe(235)
+  expect(summary.complete).toBe(true)
+  expect(summary.skippedFiles).toHaveLength(500)
+  expect(summary.skipCounts).toEqual({ "over-file-limit": 1765, "unsupported-type": 35727 })
+  expect(summary.skippedCount + summary.filesScanned).toBe(entries.length)
+})
+
+it("moves a late command target outside the sample from unsupported to failed", async () => {
+  const entries = Array.from({ length: 600 }, (_, i) => ({ path: `script${i}`, size: 10 }))
+  const { scanSummary } = await scanFileTree([{ path: "package.json", size: 64 }, ...entries],
+    async file => file.path === "package.json"
+      ? { state: "read", content: JSON.stringify({ scripts: { postinstall: "node script599" } }) }
+      : { state: "failed" },
+    { offline: true, signatures: createTestSignatures() })
+  expect(scanSummary.skipCounts).toEqual({ "unsupported-type": 599, "fetch-failed": 1 })
+})
+
+it("distinguishes archive retention budgets from genuine read failures", async () => {
+  const { scanSummary } = await scanFileTree([{ path: "a.js" }, { path: "b.js" }],
+    async file => file.path === "a.js" ? { state: "failed", reason: "over-file-limit" } : { state: "failed" },
+    { offline: true, signatures: createTestSignatures(), readMode: "archive" })
+  expect(scanSummary.skipCounts).toEqual({ "over-file-limit": 1, "fetch-failed": 1 })
+  expect(scanSummary.incompleteReason).toBe("fetch-errors")
+})
+
+it("keeps the warning when an archive budget prevents reading an executed config", async () => {
+  const result = await scanFileTree(
+    [{ path: ".git/config", size: 64 }, { path: "README.md", size: 10 }],
+    file => file.path === ".git/config" ? { state: "failed", reason: "over-file-limit" } : "ok",
+    { offline: true, signatures: createTestSignatures(), readMode: "archive" })
+  expect(result.scanSummary.skipCounts).toEqual({ "over-file-limit": 1 })
+  expect(result.findings.some(f => f.pattern === "UNREADABLE_EXECUTED_CONFIG")).toBe(true)
+  expect(result.riskLevel).toBe("medium")
+})
