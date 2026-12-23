@@ -390,8 +390,46 @@ export interface GitHubUserRepoSummary {
   description: string | null
 }
 
+export type GitHubAccountType = "user" | "organization"
+
+/**
+ * Public events GitHub reports for the account. The feed holds the last 30
+ * days at most, so it can't support a claim about anything older.
+ */
+export interface GitHubAccountActivity {
+  /** `unknown` when the feed could not be read. Never treat it as inactive. */
+  status: "active" | "none" | "unknown"
+  /**
+   * `user` counts events the account performed itself. `organization` counts
+   * public events across the organization's repositories, by anyone.
+   */
+  source: GitHubAccountType
+  windowDays: number
+  /** Null when `status` is `unknown`. */
+  eventCount: number | null
+  /** True when only the first page was read, so `eventCount` is a minimum. */
+  eventCountIsMinimum: boolean
+  /** Plain-text summary, ready to show. */
+  description: string
+}
+
+/**
+ * Pushes to the account's own public, non-fork repositories. Kept apart from
+ * `GitHubAccountActivity`: collaborators and bots can push too, so a push says
+ * nothing about who made it. Informational, never scored.
+ */
+export interface GitHubRepositoryPushes {
+  latestPushedAt: string | null
+  windowDays: number
+  /** Repositories pushed to inside the window, out of the 100 last pushed to. */
+  reposPushedInWindow: number
+  /** Plain-text summary, ready to show. */
+  description: string
+}
+
 export interface GitHubUserFeatures {
   username: string
+  accountType: GitHubAccountType
   accountAgeDays: number
   followers: number
   following: number
@@ -404,11 +442,13 @@ export interface GitHubUserFeatures {
   isProfileComplete: boolean
   hasCompany: boolean
   hasBio: boolean
-  recentEventCount: number
-  veryRecentEventCount: number
+  /** Public events in the last 30 days. Absent when the feed was unavailable. */
+  veryRecentEventCount?: number
+  activity: GitHubAccountActivity
+  repositoryPushes: GitHubRepositoryPushes
   profileUrl: string
   scannedAt: string
-  /** Most recently updated owned non-fork public repos (capped at 6). */
+  /** Most recently pushed owned non-fork public repos (capped at 6). */
   recentRepos?: GitHubUserRepoSummary[]
 }
 
@@ -418,13 +458,21 @@ export interface GitHubUserScanResult {
   riskScore: number
   riskFactors: RiskFactor[]
   trustSignals: RiskFactor[]
+  /**
+   * How many risk signals remain, ready to show beside the verdict: a low
+   * verdict can still carry some. Names unknown activity when none were found.
+   */
+  signalSummary: string
   recommendation: string
   profileUrl: string
   accountAgeDays: number
   followers: number
   publicRepos: number
   scannedAt: string
-  /** Most recently updated owned non-fork public repos (capped at 6). */
+  accountType: GitHubAccountType
+  activity: GitHubAccountActivity
+  repositoryPushes: GitHubRepositoryPushes
+  /** Most recently pushed owned non-fork public repos (capped at 6). */
   recentRepos?: GitHubUserRepoSummary[]
   /**
    * True when a GitHub token was supplied, GitHub rejected it with 401, and
@@ -523,7 +571,6 @@ export type ProfileFeatureField =
   | "followerFollowingRatio"
   | "ownedReposCount"
   | "totalStars"
-  | "recentEventCount"
   | "veryRecentEventCount"
   | "hasProfilePhoto"
   | "isProfileComplete"

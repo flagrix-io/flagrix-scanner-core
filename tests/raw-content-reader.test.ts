@@ -490,7 +490,7 @@ describe("scanGitHubUser recentRepos", () => {
       if (url.startsWith("https://api.github.com/users/alice%20test/repos")) {
         return jsonResponse(repoList)
       }
-      if (url.startsWith("https://api.github.com/users/alice%20test/events/public")) {
+      if (url.startsWith("https://api.github.com/users/alice/events/public")) {
         return jsonResponse([])
       }
       return new Response("not found", { status: 404 })
@@ -525,6 +525,7 @@ describe("scanGitHubUser recentRepos", () => {
   it("omits recentRepos when no repo carries a name and passes recentRepos through scoreUserProfile", () => {
     const scored = scoreUserProfile({
       username: "bob",
+      accountType: "user",
       accountAgeDays: 500,
       followers: 20,
       following: 5,
@@ -537,8 +538,16 @@ describe("scanGitHubUser recentRepos", () => {
       isProfileComplete: true,
       hasCompany: true,
       hasBio: true,
-      recentEventCount: 5,
       veryRecentEventCount: 2,
+      activity: {
+        status: "active",
+        source: "user",
+        windowDays: 30,
+        eventCount: 2,
+        eventCountIsMinimum: false,
+        description: "2 public events in the last 30 days",
+      },
+      repositoryPushes: { latestPushedAt: null, windowDays: 30, reposPushedInWindow: 0, description: "" },
       profileUrl: "https://github.com/bob",
       scannedAt: "2026-12-13T00:00:00Z",
       recentRepos: [
