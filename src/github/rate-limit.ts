@@ -61,17 +61,17 @@ export function readRateLimit(
     (!message && isRateLimitResponse(response))
   if (!limited) return null
 
-  const spent = response.headers?.get("x-ratelimit-remaining") === "0"
+  const remaining = response.headers?.get("x-ratelimit-remaining") ?? null
+  const spent = remaining === "0"
   const primary =
-    !SECONDARY_MESSAGE_RE.test(message) &&
-    (spent || (response.status === 403 && LIMIT_MESSAGE_RE.test(message)))
+    !SECONDARY_MESSAGE_RE.test(message) && (spent || LIMIT_MESSAGE_RE.test(message))
 
   // GitHub's own order: wait for retry-after when it is there, and for the
   // reset only when the hourly budget is what ran out.
   const retryAfter = numberHeader(response, "retry-after")
   const waits = [
-    retryAfter === undefined ? undefined : now + retryAfter * 1000,
-    spent ? resetTime(response, now) : undefined,
+    retryAfter === undefined || retryAfter * 1000 > MAX_RESET_AHEAD_MS ? undefined : now + retryAfter * 1000,
+    spent || (primary && remaining === null) ? resetTime(response, now) : undefined,
   ].filter((time): time is number => time !== undefined)
 
   return {

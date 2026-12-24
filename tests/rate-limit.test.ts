@@ -41,6 +41,9 @@ describe("readRateLimit", () => {
     ["both limits at once, waiting for the later", 403, { ...spent(), "retry-after": "60" }, "You have exceeded a secondary rate limit.", "secondary", iso(23)],
     ["a reset days away, from a wrong clock", 403, spent(inMinutes(3000)), "API rate limit exceeded", "primary", undefined],
     ["a reset long past, from a wrong clock", 403, spent(inMinutes(-90)), "API rate limit exceeded", "primary", undefined],
+    ["the hourly budget as a 429, named only in the message", 429, {}, "API rate limit exceeded", "primary", undefined],
+    ["the reset when only the remaining count is missing", 403, { "x-ratelimit-reset": inMinutes(23) }, "API rate limit exceeded", "primary", iso(23)],
+    ["an absurd retry-after", 403, { "retry-after": "99999999999999" }, "", "secondary", undefined],
     ["a malformed reset", 403, spent("soon"), "API rate limit exceeded", "primary", undefined],
   ])("reads %s", (_, status, headers, message, kind, retryAt) => {
     expect(read(status, headers as Record<string, string>, message)).toEqual({

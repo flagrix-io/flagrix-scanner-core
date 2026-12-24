@@ -152,7 +152,7 @@ The package also ships standalone `scoreLinkedInProfile` and `scanPdfBytes` / `s
 
 ## GitHub API rate limits
 
-`scanGitHubRepo` and `scanGitHubUser` call the GitHub REST API directly. A single repo scan issues one tree request plus up to 200 file-content requests (most repos need far fewer) — or, with `tarball: true`, one tree request plus **one** archive request whatever the file count, which is what makes a scan viable without a token at all. Unauthenticated, GitHub allows **60 requests/hour** — enough for scans of small repos. Pass a `githubToken` in the options (a fine-grained token needs no permissions for public repos and Contents: read for private ones) to raise this to **5,000 requests/hour** and to scan private repositories:
+`scanGitHubRepo` and `scanGitHubUser` call the GitHub REST API directly. A single repo scan issues a few requests plus one for each file it reads, which can be over 200 (most repos need far fewer) — or, with `tarball: true`, one tree request plus **one** archive request whatever the file count, which is what makes a scan viable without a token at all. Unauthenticated, GitHub allows **60 requests/hour** — enough for scans of small repos. Pass a `githubToken` in the options (a fine-grained token needs no permissions for public repos and Contents: read for private ones) to raise this to **5,000 requests/hour** and to scan private repositories:
 
 ```ts
 await scanGitHubRepo(repo, { signatures, githubToken })
