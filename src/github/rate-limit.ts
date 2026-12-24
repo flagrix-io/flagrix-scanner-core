@@ -91,6 +91,21 @@ export async function readErrorMessage(response: Response): Promise<string> {
   }
 }
 
+/** The hourly budget a response reports, or null without usable headers. */
+export function readQuota(response: Response, authenticated: boolean, now = Date.now()): GitHubQuota | null {
+  const limit = numberHeader(response, "x-ratelimit-limit")
+  const remaining = numberHeader(response, "x-ratelimit-remaining")
+  const reset = resetTime(response, now)
+  const resource = response.headers?.get("x-ratelimit-resource") ?? "core"
+  if (!limit || remaining === undefined || reset === undefined || resource !== "core") return null
+  return {
+    limit,
+    remaining: Math.min(remaining, limit),
+    resetAt: new Date(reset).toISOString(),
+    authenticated,
+  }
+}
+
 /**
  * Follows the hourly budget across a scan's responses.
  *
@@ -102,18 +117,8 @@ export class QuotaTracker {
   private quota: GitHubQuota | undefined
 
   note(response: Response, authenticated: boolean): void {
-    const limit = numberHeader(response, "x-ratelimit-limit")
-    const remaining = numberHeader(response, "x-ratelimit-remaining")
-    const reset = resetTime(response, Date.now())
-    const resource = response.headers?.get("x-ratelimit-resource") ?? "core"
-    if (!limit || remaining === undefined || reset === undefined || resource !== "core") return
-
-    const next: GitHubQuota = {
-      limit,
-      remaining: Math.min(remaining, limit),
-      resetAt: new Date(reset).toISOString(),
-      authenticated,
-    }
+    const next = readQuota(response, authenticated)
+    if (!next) return
     const last = this.quota
     // A rejected token drops the scan to the anonymous budget, which is then
     // the one that matters. Never go back.

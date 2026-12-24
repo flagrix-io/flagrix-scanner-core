@@ -86,6 +86,7 @@ export {
 // GitHub scanners
 export { scanGitHubRepo } from "./github/repo-scanner.js"
 export { GitHubApiError } from "./github/api-error.js"
+export { readQuota, readRateLimit } from "./github/rate-limit.js"
 export { detectHistoryTampering } from "./github/history-signals.js"
 export { matchOsvFeed, normalizePypiName } from "./github/osv-feed.js"
 export { scanGitHubUser } from "./github/user-scanner.js"

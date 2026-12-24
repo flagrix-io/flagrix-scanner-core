@@ -192,7 +192,8 @@ try {
 
 Both scanners return `quota` when GitHub sends its headers. If you have just
 called `GET /repos/{owner}/{repo}` yourself, pass the answer as `knownRepo` and a
-scan without a token skips that request.
+scan without a token skips that request. `readRateLimit` and `readQuota` read the
+same details from a response of your own.
 
 **Qualify the verdict when coverage is limited.** `complete` describes
 selected reads and oversized executable files. A scan can read every selected
