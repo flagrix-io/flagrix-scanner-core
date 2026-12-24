@@ -160,7 +160,7 @@ export async function scanGitHubRepo(
   // A caller that has just looked the repo up can pass what it learned.
   const known = hasValidToken ? undefined : options.knownRepo
   if (known) {
-    branch ||= known.defaultBranch
+    branch ||= known.defaultBranch || "main"
     repoIsPrivate = known.private
     adoptFullName(known.fullName)
   } else if (!branch || (options.rawContent && hasValidToken)) {

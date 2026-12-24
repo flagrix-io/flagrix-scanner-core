@@ -64,14 +64,15 @@ export function readRateLimit(
   const remaining = response.headers?.get("x-ratelimit-remaining") ?? null
   const spent = remaining === "0"
   const primary =
-    !SECONDARY_MESSAGE_RE.test(message) && (spent || LIMIT_MESSAGE_RE.test(message))
+    !SECONDARY_MESSAGE_RE.test(message) &&
+    (spent || (remaining === null && LIMIT_MESSAGE_RE.test(message)))
 
   // GitHub's own order: wait for retry-after when it is there, and for the
   // reset only when the hourly budget is what ran out.
   const retryAfter = numberHeader(response, "retry-after")
   const waits = [
     retryAfter === undefined || retryAfter * 1000 > MAX_RESET_AHEAD_MS ? undefined : now + retryAfter * 1000,
-    spent || (primary && remaining === null) ? resetTime(response, now) : undefined,
+    primary || spent ? resetTime(response, now) : undefined,
   ].filter((time): time is number => time !== undefined)
 
   return {
@@ -117,7 +118,8 @@ export class QuotaTracker {
   private quota: GitHubQuota | undefined
 
   note(response: Response, authenticated: boolean): void {
-    const next = readQuota(response, authenticated)
+    // A rejected token has no budget: the headers describe the anonymous one.
+    const next = response.status === 401 ? null : readQuota(response, authenticated)
     if (!next) return
     const last = this.quota
     // A rejected token drops the scan to the anonymous budget, which is then

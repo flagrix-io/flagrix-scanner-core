@@ -245,7 +245,9 @@ async function fetchPublicEvents(
       tokenRejected = response.status === 401
       await response.body?.cancel().catch(() => {})
       const { Authorization: _, ...anonymous } = headers
-      response = await fetchImpl(url, { headers: anonymous })
+      // A token that is only refused here still sets the scan's quota, so don't
+      // count this retry against the anonymous one.
+      response = await (tokenRejected ? fetchImpl : fetch)(url, { headers: anonymous })
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})

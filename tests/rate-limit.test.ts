@@ -43,6 +43,7 @@ describe("readRateLimit", () => {
     ["a reset long past, from a wrong clock", 403, spent(inMinutes(-90)), "API rate limit exceeded", "primary", undefined],
     ["the hourly budget as a 429, named only in the message", 429, {}, "API rate limit exceeded", "primary", undefined],
     ["the reset when only the remaining count is missing", 403, { "x-ratelimit-reset": inMinutes(23) }, "API rate limit exceeded", "primary", iso(23)],
+    ["a limit with hourly budget left", 403, { "x-ratelimit-remaining": "41", "x-ratelimit-reset": inMinutes(50) }, "Rate limit hit, slow down", "secondary", undefined],
     ["an absurd retry-after", 403, { "retry-after": "99999999999999" }, "", "secondary", undefined],
     ["a malformed reset", 403, spent("soon"), "API rate limit exceeded", "primary", undefined],
   ])("reads %s", (_, status, headers, message, kind, retryAt) => {
@@ -110,6 +111,13 @@ describe("QuotaTracker", () => {
     const quota = new QuotaTracker()
     quota.note(new Response(null), false)
     quota.note(headers(3, { "x-ratelimit-resource": "search" }), false)
+    expect(quota.current).toBeUndefined()
+  })
+
+  it("ignores the anonymous headers of a rejected token", () => {
+    const quota = new QuotaTracker()
+    const { headers: h } = headers(12)
+    quota.note(new Response(null, { status: 401, headers: h }), true)
     expect(quota.current).toBeUndefined()
   })
 
@@ -211,6 +219,25 @@ describe("scan request counts", () => {
 })
 
 describe("rate limits in scans", () => {
+  it("keeps the token's quota when only the events feed refuses the token", async () => {
+    mockGitHub()
+    const api = global.fetch
+    global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const token = "Authorization" in ((init?.headers ?? {}) as Record<string, string>)
+      if (token && String(input).includes("/events"))
+        return reply({ message: "Resource not accessible by personal access token" }, 403)
+      const response = await api(input, init)
+      if (token) {
+        response.headers.set("x-ratelimit-limit", "5000")
+        response.headers.set("x-ratelimit-remaining", "4000")
+      }
+      return response
+    }) as typeof fetch
+    const result = await scanGitHubUser("dev", { githubToken: "t" })
+    expect(result.activity.status).not.toBe("unknown")
+    expect(result.quota).toMatchObject({ limit: 5000, remaining: 4000, authenticated: true })
+  })
+
   it("throws the reset time when the scan can't start", async () => {
     mockGitHub(0)
     await expect(scan()).rejects.toMatchObject({
