@@ -152,7 +152,7 @@ The package also ships standalone `scoreLinkedInProfile` and `scanPdfBytes` / `s
 
 ## GitHub API rate limits
 
-`scanGitHubRepo` and `scanGitHubUser` call the GitHub REST API directly. A single repo scan issues one tree request plus up to 200 file-content requests (most repos need far fewer) — or, with `tarball: true`, one tree request plus **one** archive request whatever the file count, which is what makes a scan viable without a token at all. Unauthenticated, GitHub allows **60 requests/hour** — enough for scans of small repos. Pass a `githubToken` (a fine-grained or classic PAT, `public_repo`/`repo` scope) in the options to raise this to **5,000 requests/hour** and to scan private repositories:
+`scanGitHubRepo` and `scanGitHubUser` call the GitHub REST API directly. A single repo scan issues one tree request plus up to 200 file-content requests (most repos need far fewer) — or, with `tarball: true`, one tree request plus **one** archive request whatever the file count, which is what makes a scan viable without a token at all. Unauthenticated, GitHub allows **60 requests/hour** — enough for scans of small repos. Pass a `githubToken` in the options (a fine-grained token needs no permissions for public repos and Contents: read for private ones) to raise this to **5,000 requests/hour** and to scan private repositories:
 
 ```ts
 await scanGitHubRepo(repo, { signatures, githubToken })
@@ -164,6 +164,35 @@ limit's `retry-after`) stops the read — there is no point spending the next 15
 requests on certain refusals — and every file that went unread is recorded as
 `rate-limited`. The result then carries `scanSummary.complete: false` and
 `scanSummary.incompleteReason: "rate-limit"`.
+
+`rateLimit` on that result says what to do next. `kind` is `primary` for the
+hourly budget and `secondary` for short-term throttling, which a token doesn't
+prevent. `retryAt` is when to try again. It is absent when GitHub didn't say, or
+sent a time that can't be right, and GitHub then asks for at least a minute.
+`authenticated` is false when the refused request carried no token, so the
+budget was shared by everyone on the same IP address.
+
+A scan that can't start throws a `GitHubApiError`. Its `kind` separates
+`rate-limit` from `token-rejected`, `token-permission`, `token-policy`, `sso` and
+`not-found`, and `rateLimit` carries the same details. A `token-rejected` error
+has it too when the retry without the token hit the limit.
+
+```ts
+try {
+  const { quota } = await scanGitHubRepo(repo, { signatures })
+  if (quota && quota.remaining <= quota.limit / 2) {
+    console.log(`${quota.remaining} of ${quota.limit} left until ${quota.resetAt}`)
+  }
+} catch (error) {
+  if (error instanceof GitHubApiError && error.kind === "rate-limit") {
+    console.log(error.rateLimit?.retryAt ?? "wait a minute")
+  }
+}
+```
+
+Both scanners return `quota` when GitHub sends its headers. If you have just
+called `GET /repos/{owner}/{repo}` yourself, pass the answer as `knownRepo` and a
+scan without a token skips that request.
 
 **Qualify the verdict when coverage is limited.** `complete` describes
 selected reads and oversized executable files. A scan can read every selected

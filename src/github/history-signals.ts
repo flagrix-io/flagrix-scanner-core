@@ -114,13 +114,14 @@ export async function fetchHistorySignals(
   repoPath: string,
   branch: string,
   commitSha: string,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  fetchImpl: typeof fetch = fetch
 ): Promise<GitHubFinding[]> {
   try {
     const ref = encodeURIComponent(`refs/heads/${branch}`)
     const [activityResponse, commitsResponse] = await Promise.all([
-      fetch(`https://api.github.com/repos/${repoPath}/activity?ref=${ref}&per_page=100`, { headers }),
-      fetch(`https://api.github.com/repos/${repoPath}/commits?sha=${commitSha}&per_page=100`, { headers }),
+      fetchImpl(`https://api.github.com/repos/${repoPath}/activity?ref=${ref}&per_page=100`, { headers }),
+      fetchImpl(`https://api.github.com/repos/${repoPath}/commits?sha=${commitSha}&per_page=100`, { headers }),
     ])
     if (!activityResponse.ok || !commitsResponse.ok) return []
     const activity: unknown = await activityResponse.json()
