@@ -1,26 +1,31 @@
-/**
- * Whether a failed response is GitHub refusing because the request budget is
- * spent — the primary hourly limit (`x-ratelimit-remaining: 0`) or a secondary
- * limit, which answers 403/429 with `retry-after` instead.
- *
- * Headers only: the caller may still want to read the body, and mid-scan this
- * is asked once per file, where parsing JSON for every miss would be waste.
- */
-export function isRateLimitResponse(response: Response): boolean {
-  if (response.status !== 403 && response.status !== 429) return false
-  return (
-    response.headers?.get("x-ratelimit-remaining") === "0" ||
-    response.headers?.get("retry-after") !== null
-  )
-}
+import type { GitHubApiErrorKind, GitHubRateLimit } from "../types/index.js"
+import { readErrorMessage, readRateLimit } from "./rate-limit.js"
 
 /**
- * Turns a failed GitHub API response into an actionable error.
- *
- * GitHub uses 403 for several unrelated conditions (SAML/SSO enforcement,
- * disabled classic PATs, rate limiting) and explains which one in the JSON
- * body — so surface that instead of a bare status code.
+ * A failed GitHub request. `kind` says what went wrong, so a caller can choose
+ * its own words and next step without matching on `message`.
  */
+export class GitHubApiError extends Error {
+  readonly kind: GitHubApiErrorKind
+  readonly status: number
+  /**
+   * Set when GitHub's request limit is in the way: always for `rate-limit`,
+   * and for `token-rejected` when the retry without the token hit the limit.
+   */
+  readonly rateLimit?: GitHubRateLimit
+
+  constructor(
+    message: string,
+    details: { kind: GitHubApiErrorKind; status: number; rateLimit?: GitHubRateLimit | null }
+  ) {
+    super(message)
+    this.name = "GitHubApiError"
+    this.kind = details.kind
+    this.status = details.status
+    if (details.rateLimit) this.rateLimit = details.rateLimit
+  }
+}
+
 /**
  * What a 404 means depends on whether we were carrying a token.
  *
@@ -31,55 +36,82 @@ export function isRateLimitResponse(response: Response): boolean {
  * whose repository access does not cover this repo. Reporting both as the same
  * "add a token" message sends someone who already has a token nowhere.
  */
-export function githubNotFoundError(hasToken: boolean): Error {
-  return hasToken
-    ? new Error(
-        "Your GitHub token can't see this repository — it may have expired, or it may not include this repo. Check it in Flagrix settings (404)."
-      )
-    : new Error(
-        "This appears to be a private repository. To scan private repos, add a GitHub personal access token in Flagrix settings."
-      )
+export function githubNotFoundError(hasToken: boolean): GitHubApiError {
+  return new GitHubApiError(
+    hasToken
+      ? "Your GitHub token can't see this repository — it may have expired, or it may not include this repo. Check it in Flagrix settings (404)."
+      : "This appears to be a private repository. To scan private repos, add a GitHub personal access token in Flagrix settings.",
+    { kind: "not-found", status: 404 }
+  )
 }
 
+/**
+ * The error for a rejected token when the retry without it also failed on the
+ * request limit. The token is the thing to fix, but waiting works too.
+ */
+export function tokenRejectedAndLimited(
+  rejected: GitHubApiError,
+  rateLimit: GitHubRateLimit | undefined
+): GitHubApiError {
+  return new GitHubApiError(rejected.message, { kind: rejected.kind, status: rejected.status, rateLimit })
+}
+
+/**
+ * Turns a failed GitHub API response into an actionable error.
+ *
+ * GitHub uses 403 for several unrelated conditions (SAML/SSO enforcement,
+ * disabled classic PATs, missing permissions, rate limiting) and explains
+ * which one in the JSON body — so surface that instead of a bare status code.
+ */
 export async function githubApiError(
   response: Response,
-  fallback = "GitHub API error"
-): Promise<Error> {
-  let apiMessage = ""
-  try {
-    const body = (await response.json()) as { message?: unknown }
-    if (typeof body?.message === "string") apiMessage = body.message
-  } catch {
-    // Non-JSON body — fall through to the status-only message.
-  }
+  fallback = "GitHub API error",
+  authenticated = false
+): Promise<GitHubApiError> {
+  const { status } = response
+  const apiMessage = await readErrorMessage(response)
+  const error = (kind: GitHubApiErrorKind, message: string) =>
+    new GitHubApiError(message, { kind, status })
 
-  if (response.status === 401) {
-    return new Error(
+  if (status === 401) {
+    return error(
+      "token-rejected",
       "GitHub token is invalid or expired — update it in Flagrix settings (401)."
     )
   }
 
-  if (response.status === 403) {
-    if (/saml|sso/i.test(apiMessage) || response.headers?.get("x-github-sso")) {
-      return new Error(
-        "This organization requires SSO authorization for your token. Open github.com/settings/tokens and use 'Configure SSO' on your token to authorize it for the organization (403)."
-      )
-    }
-    if (/personal access token/i.test(apiMessage)) {
-      return new Error(
-        `This organization restricts personal access tokens — ${apiMessage} (403).`
-      )
-    }
-    if (response.headers?.get("x-ratelimit-remaining") === "0") {
-      return new Error(
-        "GitHub API rate limit exceeded. Add a personal access token in Flagrix settings to raise the limit (403)."
-      )
-    }
+  if (status === 403 && (/\b(saml|sso)\b/i.test(apiMessage) || response.headers?.get("x-github-sso"))) {
+    return error(
+      "sso",
+      "This organization requires SSO authorization for your token. Open github.com/settings/tokens and use 'Configure SSO' on your token to authorize it for the organization (403)."
+    )
   }
 
-  return new Error(
-    apiMessage
-      ? `${fallback}: ${response.status} — ${apiMessage}`
-      : `${fallback}: ${response.status}`
+  const rateLimit = readRateLimit(response, authenticated, apiMessage)
+  if (rateLimit) {
+    return new GitHubApiError(
+      rateLimit.kind === "primary"
+        ? `GitHub API rate limit reached (${status}).`
+        : `GitHub is temporarily limiting requests — secondary rate limit (${status}).`,
+      { kind: "rate-limit", status, rateLimit }
+    )
+  }
+
+  if (status === 403 && /resource not accessible by personal access token/i.test(apiMessage)) {
+    return error(
+      "token-permission",
+      "Your GitHub token can't read this. For a private repo it needs Contents: Read-only (403)."
+    )
+  }
+  if (status === 403 && /personal access token/i.test(apiMessage)) {
+    return error(
+      "token-policy",
+      `This organization restricts personal access tokens — ${apiMessage} (403).`
+    )
+  }
+
+  return error(
+    status === 404 ? "not-found" : "other",
+    apiMessage ? `${fallback}: ${status} — ${apiMessage}` : `${fallback}: ${status}`
   )
 }

@@ -11,6 +11,7 @@
 import type {
   FileTreeEntry,
   FileTreeReader,
+  GitHubRateLimit,
   GitHubRepoInfo,
   GitHubScanResult,
   RepoScanOptions,
@@ -24,9 +25,10 @@ import {
   scanFileTree,
 } from "../tree/file-tree-scanner.js"
 import {
+  type GitHubApiError,
   githubApiError,
   githubNotFoundError,
-  isRateLimitResponse,
+  tokenRejectedAndLimited,
 } from "./api-error.js"
 import { fetchHistorySignals } from "./history-signals.js"
 import {
@@ -35,6 +37,7 @@ import {
   type TarballFallbackReason,
   type TarballKeep,
 } from "./tarball.js"
+import { isRateLimitResponse, QuotaTracker, readErrorMessage, readRateLimit } from "./rate-limit.js"
 
 interface GitHubTreeItem {
   path: string
@@ -83,7 +86,15 @@ export async function scanGitHubRepo(
   const token = options.githubToken?.trim()
   let hasValidToken = Boolean(token)
   let tokenRejected = false
-  let tokenRejectedError: Error | null = null
+  let tokenRejectedError: GitHubApiError | null = null
+  const quota = new QuotaTracker()
+
+  // Every GitHub API request goes through here, so the quota stays current.
+  const fetchCounted: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init)
+    quota.note(response, "Authorization" in ((init?.headers ?? {}) as Record<string, string>))
+    return response
+  }
 
   if (token) {
     headers["Authorization"] = `Bearer ${token}`
@@ -96,13 +107,13 @@ export async function scanGitHubRepo(
   // instead of telling the user to add one.
   async function fetchGitHubApi(url: string): Promise<{ response: Response; retriedUnauth: boolean }> {
     const reqHeaders = { ...headers }
-    const response = await fetch(url, { headers: reqHeaders })
+    const response = await fetchCounted(url, { headers: reqHeaders })
     if (response.status === 401 && "Authorization" in reqHeaders) {
       tokenRejectedError ??= await githubApiError(response)
       hasValidToken = false
       tokenRejected = true
       delete headers["Authorization"]
-      return { response: await fetch(url, { headers: { ...headers } }), retriedUnauth: true }
+      return { response: await fetchCounted(url, { headers: { ...headers } }), retriedUnauth: true }
     }
     return { response, retriedUnauth: false }
   }
@@ -116,11 +127,11 @@ export async function scanGitHubRepo(
       if (retriedUnauth && tokenRejectedError) throw tokenRejectedError
       throw githubNotFoundError(hasValidToken)
     }
-    if (tokenRejected && tokenRejectedError && isRateLimitResponse(response)) {
-      await response.body?.cancel().catch(() => {})
-      throw tokenRejectedError
+    const error = await githubApiError(response, undefined, hasValidToken)
+    if (tokenRejected && tokenRejectedError && error.kind === "rate-limit") {
+      throw tokenRejectedAndLimited(tokenRejectedError, error.rateLimit)
     }
-    throw await githubApiError(response)
+    throw error
   }
 
   let canonicalOwner = repo.owner
@@ -128,12 +139,31 @@ export async function scanGitHubRepo(
   let encodedOwner = encodeURIComponent(canonicalOwner)
   let encodedRepo = encodeURIComponent(canonicalRepo)
 
+  // Follow renamed/transferred repos so raw.githubusercontent.com reads the
+  // canonical owner/repo path.
+  function adoptFullName(fullName: unknown): void {
+    if (typeof fullName !== "string") return
+    const parts = fullName.split("/")
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      canonicalOwner = parts[0]
+      canonicalRepo = parts[1]
+      encodedOwner = encodeURIComponent(canonicalOwner)
+      encodedRepo = encodeURIComponent(canonicalRepo)
+    }
+  }
+
   let branch = repo.branch
   let repoIsPrivate: boolean | undefined
   // Fetch repo metadata when the default branch is unknown, or when using
   // rawContent with a token so `private` and canonical `full_name` are known
   // upfront (1 authenticated call out of 5,000/hr) instead of guessing on 404.
-  if (!branch || (options.rawContent && hasValidToken)) {
+  // A caller that has just looked the repo up can pass what it learned.
+  const known = hasValidToken ? undefined : options.knownRepo
+  if (known) {
+    branch ||= known.defaultBranch || "main"
+    repoIsPrivate = known.private
+    adoptFullName(known.fullName)
+  } else if (!branch || (options.rawContent && hasValidToken)) {
     const { response: repoResponse, retriedUnauth } = await fetchGitHubApi(
       `https://api.github.com/repos/${encodedOwner}/${encodedRepo}`
     )
@@ -147,17 +177,7 @@ export async function scanGitHubRepo(
     if (typeof repoData.private === "boolean") {
       repoIsPrivate = repoData.private
     }
-    // Follow renamed/transferred repos so raw.githubusercontent.com reads the
-    // canonical owner/repo path.
-    if (typeof repoData.full_name === "string") {
-      const parts = repoData.full_name.split("/")
-      if (parts.length === 2 && parts[0] && parts[1]) {
-        canonicalOwner = parts[0]
-        canonicalRepo = parts[1]
-        encodedOwner = encodeURIComponent(canonicalOwner)
-        encodedRepo = encodeURIComponent(canonicalRepo)
-      }
-    }
+    adoptFullName(repoData.full_name)
   }
 
   // Pin the scan to the branch's current commit so the whole read — tree
@@ -202,7 +222,8 @@ export async function scanGitHubRepo(
     `${encodedOwner}/${encodedRepo}`,
     branch,
     commitSha,
-    { ...headers }
+    { ...headers },
+    fetchCounted
   )
 
   // Reading the repo as one tarball is opt-in: in the extension it needs an
@@ -250,13 +271,13 @@ export async function scanGitHubRepo(
       )
       const tarballFetch: typeof fetch = async (input, init) => {
         const reqHeaders = { ...headers }
-        const res = await fetch(input, { ...init, headers: reqHeaders })
+        const res = await fetchCounted(input, { ...init, headers: reqHeaders })
         if (res.status === 401 && "Authorization" in reqHeaders) {
           await res.body?.cancel().catch(() => {})
           hasValidToken = false
           tokenRejected = true
           delete headers["Authorization"]
-          return fetch(input, { ...init, headers: { ...headers } })
+          return fetchCounted(input, { ...init, headers: { ...headers } })
         }
         return res
       }
@@ -283,6 +304,7 @@ export async function scanGitHubRepo(
   // letting in-flight ones finish.
   let apiRateLimited = false
   let rawRateLimited = false
+  let rateLimit: GitHubRateLimit | undefined
   let readViaRaw = false
   let readViaApi = false
   // Private repos cannot be fetched from raw.githubusercontent.com in a
@@ -346,6 +368,8 @@ export async function scanGitHubRepo(
             useApiContents = true
           } else {
             rawRateLimited = true
+            // This host counts downloads apart from the API and sends no reset.
+            rateLimit ??= readRateLimit(rawResponse, false) ?? undefined
             return { state: "rate-limited" }
           }
         } else {
@@ -358,19 +382,25 @@ export async function scanGitHubRepo(
 
     const contentUrl = `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/contents/${encodedPath}?ref=${commitSha}`
     const reqHeaders = { ...headers }
-    let contentResponse = await fetch(contentUrl, { headers: reqHeaders })
+    let contentResponse = await fetchCounted(contentUrl, { headers: reqHeaders })
     if (contentResponse.status === 401 && "Authorization" in reqHeaders) {
       await contentResponse.body?.cancel().catch(() => {})
       hasValidToken = false
       tokenRejected = true
       delete headers["Authorization"]
-      contentResponse = await fetch(contentUrl, { headers: { ...headers } })
+      contentResponse = await fetchCounted(contentUrl, { headers: { ...headers } })
     }
 
     if (!contentResponse.ok) {
-      await contentResponse.body?.cancel().catch(() => {})
-      if (isRateLimitResponse(contentResponse)) {
+      // A secondary limit can say so only in the message, so a 403 is worth
+      // reading. Other failures aren't.
+      const refused = contentResponse.status === 403 || contentResponse.status === 429
+      const message = refused ? await readErrorMessage(contentResponse) : ""
+      if (!refused) await contentResponse.body?.cancel().catch(() => {})
+      const limit = readRateLimit(contentResponse, hasValidToken, message)
+      if (limit) {
         apiRateLimited = true
+        rateLimit ??= limit
         return { state: "rate-limited" }
       }
       return { state: "failed" }
@@ -427,6 +457,8 @@ export async function scanGitHubRepo(
     repo,
     commitSha,
     ...(tokenRejected ? { tokenRejected: true } : {}),
+    ...(rateLimit && scanSummary.incompleteReason === "rate-limit" ? { rateLimit } : {}),
+    ...(quota.current ? { quota: quota.current } : {}),
     scanSummary: {
       ...scanSummary,
       listedEntries: tree.tree.length,

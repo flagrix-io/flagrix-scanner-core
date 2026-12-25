@@ -8,6 +8,7 @@
 import type {
   GitHubAccountActivity,
   GitHubAccountType,
+  GitHubQuota,
   GitHubRepositoryPushes,
   GitHubUserFeatures,
   GitHubUserRepoSummary,
@@ -18,7 +19,8 @@ import type {
   UserProfileRuleset,
   UserScanOptions
 } from "../types/index.js"
-import { githubApiError, isRateLimitResponse } from "./api-error.js"
+import { GitHubApiError, githubApiError, tokenRejectedAndLimited } from "./api-error.js"
+import { QuotaTracker, readErrorMessage, readRateLimit } from "./rate-limit.js"
 import { DEFAULT_USER_PROFILE_RULES } from "./user-profile-ruleset.js"
 
 interface GitHubAPIUser {
@@ -60,15 +62,19 @@ export async function scanGitHubUser(
   username: string,
   options: UserScanOptions = {}
 ): Promise<GitHubUserScanResult> {
-  const { features, tokenRejected } = await fetchUserFeatures(username, options.githubToken)
+  const { features, tokenRejected, quota } = await fetchUserFeatures(username, options.githubToken)
   const scored = scoreUserProfile(features, options.userProfileRules)
-  return tokenRejected ? { ...scored, tokenRejected: true } : scored
+  return {
+    ...scored,
+    ...(tokenRejected ? { tokenRejected: true } : {}),
+    ...(quota ? { quota } : {}),
+  }
 }
 
 async function fetchUserFeatures(
   username: string,
   githubToken?: string
-): Promise<{ features: GitHubUserFeatures; tokenRejected: boolean }> {
+): Promise<{ features: GitHubUserFeatures; tokenRejected: boolean; quota?: GitHubQuota }> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github.v3+json",
   }
@@ -93,15 +99,21 @@ async function fetchUserFeatures(
     `https://api.github.com/users/${encodedUser}/repos?per_page=${REPOS_PER_PAGE}&sort=pushed`,
   ] as const
 
+  const quota = new QuotaTracker()
+  const fetchCounted: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init)
+    quota.note(response, "Authorization" in ((init?.headers ?? {}) as Record<string, string>))
+    return response
+  }
   const fetchAll = (reqHeaders: Record<string, string>) =>
     Promise.all([
-      fetch(urls[0], { headers: reqHeaders }),
-      fetch(urls[1], { headers: reqHeaders }),
+      fetchCounted(urls[0], { headers: reqHeaders }),
+      fetchCounted(urls[1], { headers: reqHeaders }),
     ])
 
   let responses = await fetchAll({ ...headers })
   let tokenRejected = false
-  let tokenRejectedError: Error | null = null
+  let tokenRejectedError: GitHubApiError | null = null
 
   if (token && responses.some((r) => r.status === 401)) {
     const first401 = responses.find((r) => r.status === 401)!
@@ -118,15 +130,17 @@ async function fetchUserFeatures(
 
   const checkFailure = async (response: Response, fallback?: string): Promise<void> => {
     if (response.ok) return
-    if (tokenRejected && tokenRejectedError && isRateLimitResponse(response)) {
-      await response.body?.cancel().catch(() => {})
-      throw tokenRejectedError
+    const error = await githubApiError(response, fallback, "Authorization" in headers)
+    if (tokenRejectedError && error.kind === "rate-limit") {
+      throw tokenRejectedAndLimited(tokenRejectedError, error.rateLimit)
     }
-    throw await githubApiError(response, fallback)
+    throw error
   }
 
   if (!userResponse.ok) {
-    if (userResponse.status === 404) throw new Error(`User "${username}" not found`)
+    if (userResponse.status === 404) {
+      throw new GitHubApiError(`User "${username}" not found`, { kind: "not-found", status: 404 })
+    }
     await checkFailure(userResponse)
   }
   await checkFailure(reposResponse, "Failed to fetch repositories")
@@ -137,7 +151,7 @@ async function fetchUserFeatures(
   ])
 
   const accountType: GitHubAccountType = user.type === "Organization" ? "organization" : "user"
-  const feed = await fetchPublicEvents(encodeURIComponent(user.login), accountType, headers)
+  const feed = await fetchPublicEvents(encodeURIComponent(user.login), accountType, headers, fetchCounted)
   if (feed.tokenRejected) tokenRejected = true
 
   const now = Date.now()
@@ -199,6 +213,7 @@ async function fetchUserFeatures(
       ...(recentRepos.length > 0 ? { recentRepos } : {}),
     },
     tokenRejected,
+    quota: quota.current,
   }
 }
 
@@ -214,7 +229,8 @@ async function fetchUserFeatures(
 async function fetchPublicEvents(
   encodedLogin: string,
   accountType: GitHubAccountType,
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  fetchImpl: typeof fetch
 ): Promise<{ events: unknown[] | null; tokenRejected: boolean }> {
   const path =
     accountType === "organization"
@@ -224,12 +240,14 @@ async function fetchPublicEvents(
   let tokenRejected = false
 
   try {
-    let response = await fetch(url, { headers })
+    let response = await fetchImpl(url, { headers })
     if (headers["Authorization"] && (await refusesToken(response))) {
       tokenRejected = response.status === 401
       await response.body?.cancel().catch(() => {})
       const { Authorization: _, ...anonymous } = headers
-      response = await fetch(url, { headers: anonymous })
+      // A token that is only refused here still sets the scan's quota, so don't
+      // count this retry against the anonymous one.
+      response = await (tokenRejected ? fetchImpl : fetch)(url, { headers: anonymous })
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {})
@@ -245,9 +263,8 @@ async function fetchPublicEvents(
 /** A secondary rate limit can answer 403 with only the message to say so. */
 async function refusesToken(response: Response): Promise<boolean> {
   if (response.status === 401) return true
-  if (response.status !== 403 || isRateLimitResponse(response)) return false
-  const body = await response.clone().text()
-  return !/rate limit|abuse detection/i.test(body)
+  if (response.status !== 403) return false
+  return !readRateLimit(response, true, await readErrorMessage(response.clone()))
 }
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`

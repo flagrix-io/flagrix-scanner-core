@@ -286,6 +286,41 @@ export interface FileTreeScanOptions {
   projectRoots?: readonly string[]
 }
 
+/** What a failed GitHub request ran into. */
+export type GitHubApiErrorKind =
+  | "rate-limit"
+  | "token-rejected" // 401: invalid, expired or revoked
+  | "token-permission" // the token lacks a permission, such as Contents: read
+  | "token-policy" // the organization restricts this kind of token
+  | "sso" // the organization requires SSO authorization
+  | "not-found" // 404: missing, or not visible to the caller
+  | "other"
+
+/** GitHub refused a request because of a request limit. */
+export interface GitHubRateLimit {
+  /**
+   * `primary` is the hourly budget. `secondary` is short-term throttling,
+   * which a token doesn't prevent.
+   */
+  kind: "primary" | "secondary"
+  /** Whether the refused request carried a token. Without one the budget is shared by IP address. */
+  authenticated: boolean
+  /**
+   * When to try again (ISO). Absent when GitHub didn't say. GitHub then asks
+   * for a wait of at least a minute.
+   */
+  retryAt?: string
+}
+
+/** The hourly GitHub API budget as of the scan's last response. */
+export interface GitHubQuota {
+  limit: number
+  remaining: number
+  /** When the budget is full again (ISO). */
+  resetAt: string
+  authenticated: boolean
+}
+
 export interface GitHubScanResult extends RiskAssessment {
   repo: GitHubRepoInfo
   /**
@@ -370,6 +405,10 @@ export interface GitHubScanResult extends RiskAssessment {
   findings: GitHubFinding[]
   safeToClone: boolean
   scannedAt: Date
+  /** The limit that cut the scan short, when `incompleteReason` is `rate-limit`. */
+  rateLimit?: GitHubRateLimit
+  /** Absent when GitHub sent no quota headers. */
+  quota?: GitHubQuota
   /**
    * True when a GitHub token was supplied, GitHub rejected it with 401, and
    * the scan succeeded by retrying unauthenticated against the public repo.
@@ -479,6 +518,8 @@ export interface GitHubUserScanResult {
    * the scan succeeded by retrying unauthenticated against the public profile.
    */
   tokenRejected?: boolean
+  /** Absent when GitHub sent no quota headers. */
+  quota?: GitHubQuota
 }
 
 // ─── PDF / Document ──────────────────────────────────────────────────────────
@@ -652,6 +693,13 @@ export interface RepoScanOptions {
    * reads transparently fall back to the authenticated Contents API.
    */
   rawContent?: boolean
+  /**
+   * What the caller already knows about the repo from its own recent
+   * `GET /repos/{owner}/{repo}`, to save the scan that request. Used only
+   * without a working token: with one, the scan asks for itself, which also
+   * checks the token.
+   */
+  knownRepo?: { defaultBranch: string; private: boolean; fullName: string }
 }
 
 /** Packages malicious in every version (`all`) or in the listed `versions`. */
