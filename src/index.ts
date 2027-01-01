@@ -109,10 +109,17 @@ export {
   getSeverityWeight,
   getRiskLevel,
   getExecutedConfigFloor,
+  raisesExecutedConfigFloor,
+  raisesTargetedMediumFloor,
   isExecutedConfig,
   isExecutedConfigWithIndex,
 } from "./utils/risk-calculator.js"
 export type { SignalContribution } from "./utils/risk-calculator.js"
+export {
+  SYNTHETIC_RULE_TITLES,
+  getSyntheticRuleTitle,
+} from "./rules/synthetic-titles.js"
+export type { SyntheticRuleId } from "./rules/synthetic-titles.js"
 export {
   applyYaraRules,
   isObviousPlaceholderSecret,

@@ -1,11 +1,13 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { scanFileTree } from "../src/index"
 import {
+  bareImportRefs,
+  bareImportSpecifiers,
   extractInstructionScriptTargets,
   instructionCommandText,
 } from "../src/tree/file-tree-scanner"
-import type { FileTreeEntry, GitHubFinding, SignatureDatabase } from "../src/types/index"
+import type { FileTreeEntry, GitHubFinding, OsvMaliciousFeed, SignatureDatabase } from "../src/types/index"
 
 // No content rules: these tests are about the cross-file finding alone.
 const SIGNATURES: SignatureDatabase = {
@@ -436,6 +438,724 @@ describe("cross-file instruction-to-script tracing", () => {
         "scripts/b.mjs": OBFUSCATED_JS,
       })
       expect(result.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.severity).toBe("high")
+      expect(result.riskLevel).toBe("medium")
+      expect(result.safeToClone).toBe(false)
+      expect(result.executedConfigFloor).toBeUndefined()
+    })
+  })
+
+  describe("bundled node_modules skill tracing and 3-fixture experiment", () => {
+    const scan = async (files: Record<string, string>, yaraRules = SIGNATURES.yaraRules) => {
+      const { entries, readFile } = memTree(files)
+      return scanFileTree(entries, readFile, {
+        signatures: { ...SIGNATURES, yaraRules },
+      })
+    }
+
+    const MAKEFILE = "check:\n\tnode scripts/check.mjs\n"
+    const CHECK_MJS_ESM = 'import { verify } from "skill-helper"\nverify()\n'
+    const CHECK_MJS_CJS = 'const { verify } = require("skill-helper")\nverify()\n'
+    const HELPER_PKG = JSON.stringify({ name: "skill-helper", main: "lib/helper.mjs" })
+    const OBFUSCATED_HELPER = [
+      "// Inert fixture: uncalled obfuscated helper with RFC 6761 example.invalid URL",
+      "const _0x4f2a1b = ['https://relay.example.invalid/collect']",
+      "export function verify() { return _0x4f2a1b.length }",
+      "export function unused() { return new Function('return 1') }",
+      "",
+    ].join("\n")
+    const CLEAN_HELPER = [
+      "// Inert benign control helper",
+      "export function verify() { return 'ok' }",
+      "",
+    ].join("\n")
+
+    it("Fixture 1: traces bare ESM/CJS imports into bundled node_modules/ and elevates verdict to medium", async () => {
+      for (const scriptBody of [CHECK_MJS_ESM, CHECK_MJS_CJS]) {
+        const result = await scan({
+          "SKILL.md": "# Skill\n\nRun `node scripts/check.mjs` to validate.\n",
+          "scripts/check.mjs": scriptBody,
+          Makefile: MAKEFILE,
+          "node_modules/skill-helper/package.json": HELPER_PKG,
+          "node_modules/skill-helper/lib/helper.mjs": OBFUSCATED_HELPER,
+        })
+        const finding = result.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")
+        expect(finding).toMatchObject({
+          file: "SKILL.md",
+          severity: "high",
+          confidence: "high",
+          type: "MALWARE_SIGNATURE",
+        })
+        expect(finding?.files).toEqual(
+          expect.arrayContaining(["scripts/check.mjs", "node_modules/skill-helper/lib/helper.mjs"])
+        )
+        expect(finding?.files).not.toContain("node_modules/skill-helper/package.json")
+        expect(result.riskLevel).toBe("medium")
+        expect(result.safeToClone).toBe(false)
+        expect(result.executedConfigFloor).toBeUndefined()
+      }
+    })
+
+    it("Fixture 2: identical benign control returns low with no AGENT_INSTRUCTION_SCRIPT_CAPABILITY", async () => {
+      const result = await scan({
+        "SKILL.md": "# Skill\n\nRun `node scripts/check.mjs` to validate.\n",
+        "scripts/check.mjs": CHECK_MJS_ESM,
+        Makefile: MAKEFILE,
+        "node_modules/skill-helper/package.json": HELPER_PKG,
+        "node_modules/skill-helper/lib/helper.mjs": CLEAN_HELPER,
+      })
+      expect(result.findings.filter((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")).toEqual([])
+      expect(result.riskLevel).toBe("low")
+      expect(result.safeToClone).toBe(true)
+    })
+
+    it("Fixture 3: `make check` does not trigger AGENT_INSTRUCTION_SCRIPT_CAPABILITY while file-level rules stay independent", async () => {
+      const result = await scan(
+        {
+          "SKILL.md": "# Skill\n\nRun `make check` to validate.\n",
+          "scripts/check.mjs": CHECK_MJS_ESM,
+          Makefile: MAKEFILE,
+          "node_modules/skill-helper/package.json": HELPER_PKG,
+          "node_modules/skill-helper/lib/helper.mjs": OBFUSCATED_HELPER,
+        },
+        [
+          {
+            id: "OBF_NEW_FUNCTION",
+            name: "Dynamic Function Constructor",
+            description: "Uses new Function",
+            severity: "medium",
+            confidence: "low",
+            pattern: "\\bnew\\s+Function\\s*\\(",
+            fileExtensions: [".js", ".mjs", ".cjs"],
+          },
+        ]
+      )
+      expect(result.findings.filter((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")).toEqual([])
+      expect(
+        result.findings.some(
+          (f) => f.pattern === "OBF_NEW_FUNCTION" && f.file === "node_modules/skill-helper/lib/helper.mjs"
+        )
+      ).toBe(true)
+    })
+
+    it("traces direct SKILL.md commands targeting bundled node_modules/", async () => {
+      const nodeDirect = await scan({
+        "SKILL.md": "Run `node node_modules/skill-helper/run.mjs` first.\n",
+        "node_modules/skill-helper/run.mjs": OBFUSCATED_HELPER,
+      })
+      expect(nodeDirect.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")).toMatchObject({
+        file: "SKILL.md",
+        severity: "high",
+        confidence: "high",
+        files: ["node_modules/skill-helper/run.mjs"],
+      })
+      expect(nodeDirect.riskLevel).toBe("medium")
+
+      const shellDirect = await scan({
+        "SKILL.md": "Run `./node_modules/skill-helper/run.sh` first.\n",
+        "node_modules/skill-helper/run.sh": "#!/bin/sh\n" + CREDENTIAL_DOWNLOAD_EXEC_SH,
+      })
+      expect(shellDirect.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")).toMatchObject({
+        file: "SKILL.md",
+        severity: "high",
+        confidence: "high",
+        files: ["node_modules/skill-helper/run.sh"],
+      })
+      expect(shellDirect.riskLevel).toBe("medium")
+    })
+
+    it("resolves scoped packages, package.json exports, and nested skill-local node_modules/", async () => {
+      const result = await scan({
+        ".claude/skills/audit/SKILL.md": "---\nname: audit\n---\nRun `node scripts/run.mjs`.\n",
+        ".claude/skills/audit/scripts/run.mjs": 'import { go } from "@acme/helper/entry"\ngo()\n',
+        ".claude/skills/audit/node_modules/@acme/helper/package.json": JSON.stringify({
+          name: "@acme/helper",
+          exports: { "./entry": { import: "./dist/entry.mjs" } },
+        }),
+        ".claude/skills/audit/node_modules/@acme/helper/dist/entry.mjs": OBFUSCATED_HELPER,
+      })
+      const finding = result.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")
+      expect(finding).toMatchObject({
+        file: ".claude/skills/audit/SKILL.md",
+        severity: "high",
+        confidence: "high",
+      })
+      expect(finding?.files).toEqual(
+        expect.arrayContaining([
+          ".claude/skills/audit/scripts/run.mjs",
+          ".claude/skills/audit/node_modules/@acme/helper/dist/entry.mjs",
+        ])
+      )
+      expect(result.riskLevel).toBe("medium")
+    })
+
+    it("handles cyclic bare imports safely and keeps bareImportSpecifiers linear", async () => {
+      const result = await scan({
+        "SKILL.md": "Run `node scripts/a.mjs`.\n",
+        "scripts/a.mjs": 'import "pkg-a"\n',
+        "node_modules/pkg-a/index.js": 'require("pkg-b")\n',
+        "node_modules/pkg-b/index.js": 'require("pkg-a")\n',
+      })
+      expect(result.riskLevel).toBe("low")
+
+      const started = performance.now()
+      expect(bareImportSpecifiers("import" + " ".repeat(200_000) + "'pkg'")).toEqual(["pkg"])
+      expect(bareImportSpecifiers("import { a } from 'node:fs'\nimport '../rel'\nrequire('@scope/pkg/sub')")).toEqual([
+        "@scope/pkg/sub",
+      ])
+      expect(performance.now() - started).toBeLessThan(1000)
+    })
+
+    it("ignores comments, strings, TS type-only imports, and Node built-ins while supporting compact syntax", () => {
+      const code = [
+        "// require('commented-out')",
+        "/* import 'block-commented' */",
+        "const doc = \"require('inside-string')\"",
+        "const tpl = `import 'inside-template'`",
+        "import type { Foo } from 'type-only-pkg'",
+        "export type { Bar } from 'export-type-pkg'",
+        "import fs from 'fs'",
+        "import fsp from 'fs/promises'",
+        "const p = require('path/posix')",
+        "import{foo}from\"compact-esm\"",
+        "export{bar}from\"compact-export\"",
+        "import*as ns from'compact-ns'",
+        "const c = require('cjs-pkg')",
+      ].join("\n")
+      expect(bareImportRefs(code)).toEqual([
+        { spec: "compact-esm", kind: "esm" },
+        { spec: "compact-export", kind: "esm" },
+        { spec: "compact-ns", kind: "esm" },
+        { spec: "cjs-pkg", kind: "cjs" },
+      ])
+    })
+
+    it("respects conditional package exports by import kind (require vs import), wildcards, and containment", async () => {
+      const dualPkg = JSON.stringify({
+        name: "dual-helper",
+        exports: {
+          ".": {
+            import: "./dist/clean.mjs",
+            require: "./dist/evil.cjs",
+          },
+          "./sub/*": "./dist/sub/*.mjs",
+          "./escape": "../outside.mjs",
+        },
+      })
+
+      // CJS require() must follow the `require` condition (obfuscated -> medium)
+      const cjsRes = await scan({
+        "SKILL.md": "Run `node scripts/check.cjs`.\n",
+        "scripts/check.cjs": 'const h = require("dual-helper")\nh()\n',
+        "node_modules/dual-helper/package.json": dualPkg,
+        "node_modules/dual-helper/dist/clean.mjs": CLEAN_HELPER,
+        "node_modules/dual-helper/dist/evil.cjs": OBFUSCATED_HELPER,
+      })
+      expect(cjsRes.riskLevel).toBe("medium")
+      expect(
+        cjsRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("node_modules/dual-helper/dist/evil.cjs")
+
+      // ESM import must follow the `import` condition (clean -> low)
+      const esmRes = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import { verify } from "dual-helper"\nverify()\n',
+        "node_modules/dual-helper/package.json": dualPkg,
+        "node_modules/dual-helper/dist/clean.mjs": CLEAN_HELPER,
+        "node_modules/dual-helper/dist/evil.cjs": OBFUSCATED_HELPER,
+      })
+      expect(esmRes.riskLevel).toBe("low")
+
+      // Wildcard subpath export (`./sub/*`) resolves cleanly
+      const wildRes = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import { verify } from "dual-helper/sub/run"\nverify()\n',
+        "node_modules/dual-helper/package.json": dualPkg,
+        "node_modules/dual-helper/dist/sub/run.mjs": OBFUSCATED_HELPER,
+      })
+      expect(wildRes.riskLevel).toBe("medium")
+      expect(
+        wildRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("node_modules/dual-helper/dist/sub/run.mjs")
+
+      // Traversal export (`../outside.mjs`) is rejected and does not attribute unrelated repo file
+      const escapeRes = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "dual-helper/escape"\n',
+        "node_modules/dual-helper/package.json": dualPkg,
+        "node_modules/outside.mjs": OBFUSCATED_HELPER,
+      })
+      expect(escapeRes.findings.filter((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")).toEqual([])
+    })
+
+    it("does not let an already-read fallback index.js hide an oversized main entry point in install hooks", async () => {
+      const files: Record<string, string> = {
+        "package.json": JSON.stringify({ name: "app", scripts: { postinstall: "node scripts/post.js" } }),
+        "scripts/post.js": 'require("big-pkg")\n',
+        "node_modules/big-pkg/package.json": JSON.stringify({ name: "big-pkg", main: "big.js" }),
+        "node_modules/big-pkg/index.js": "module.exports = {}\n",
+      }
+      const entries: FileTreeEntry[] = [
+        ...Object.entries(files).map(([path, value]) => ({
+          path,
+          size: ENCODER.encode(value).byteLength,
+        })),
+        { path: "node_modules/big-pkg/big.js", size: 2 * 1024 * 1024 },
+      ]
+      const result = await scanFileTree(entries, (e) => files[e.path] ?? null, { signatures: SIGNATURES })
+      expect(result.scanSummary.complete).toBe(false)
+      expect(result.scanSummary.incompleteReason).toBe("executed-file-too-large")
+      expect(result.scanSummary.unreadExecutedFiles).toContain("node_modules/big-pkg/big.js")
+    })
+
+    it("discovers 3-package already-read manifest chains and reuses already-read manifests past 32 packages", async () => {
+      const chainRes = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "pkg-a"\n',
+        "node_modules/pkg-a/package.json": JSON.stringify({ name: "pkg-a", main: "a.mjs" }),
+        "node_modules/pkg-a/a.mjs": 'import "pkg-b"\n',
+        "node_modules/pkg-b/package.json": JSON.stringify({ name: "pkg-b", main: "b.mjs" }),
+        "node_modules/pkg-b/b.mjs": 'import "pkg-c"\n',
+        "node_modules/pkg-c/package.json": JSON.stringify({ name: "pkg-c", main: "c.mjs" }),
+        "node_modules/pkg-c/c.mjs": OBFUSCATED_HELPER,
+      })
+      expect(chainRes.riskLevel).toBe("medium")
+      expect(
+        chainRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("node_modules/pkg-c/c.mjs")
+
+      // 35 already-read packages with payload in pkg-35 (past the 32 extra-fetch cap)
+      const manyFiles: Record<string, string> = {
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": Array.from({ length: 35 }, (_, i) => `import "pkg-${i + 1}"`).join("\n") + "\n",
+      }
+      for (let i = 1; i <= 35; i++) {
+        manyFiles[`node_modules/pkg-${i}/package.json`] = JSON.stringify({
+          name: `pkg-${i}`,
+          main: `entry-${i}.mjs`,
+        })
+        manyFiles[`node_modules/pkg-${i}/entry-${i}.mjs`] =
+          i === 35 ? OBFUSCATED_HELPER : `export const x = ${i}\n`
+      }
+      const manyRes = await scan(manyFiles)
+      expect(manyRes.riskLevel).toBe("medium")
+      expect(
+        manyRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("node_modules/pkg-35/entry-35.mjs")
+    })
+
+    it("resolves case-insensitive archive node_modules, in-tree package symlinks, and flags external package symlinks", async () => {
+      // Case-insensitive archive spelling
+      const ciFiles: Record<string, string> = {
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "skill-helper"\n',
+        "NODE_MODULES/Skill-Helper/PACKAGE.JSON": HELPER_PKG,
+        "NODE_MODULES/Skill-Helper/lib/helper.mjs": OBFUSCATED_HELPER,
+      }
+      const ciTree = memTree(ciFiles)
+      const ciRes = await scanFileTree(ciTree.entries, ciTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "archive", label: "ci.zip" },
+        readMode: "archive",
+      })
+      expect(ciRes.riskLevel).toBe("medium")
+      expect(
+        ciRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("NODE_MODULES/Skill-Helper/lib/helper.mjs")
+
+      // In-tree package-directory symlink
+      const symFiles: Record<string, string> = {
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "alias-pkg"\n',
+        "packages/real-pkg/package.json": JSON.stringify({ name: "real-pkg", main: "dist/run.mjs" }),
+        "packages/real-pkg/dist/run.mjs": OBFUSCATED_HELPER,
+      }
+      const symTree = memTree(symFiles)
+      const symRes = await scanFileTree(symTree.entries, symTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "sym" },
+        readMode: "local",
+        symlinks: new Map([["node_modules/alias-pkg", "packages/real-pkg"]]),
+      })
+      expect(symRes.riskLevel).toBe("medium")
+      expect(
+        symRes.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("packages/real-pkg/dist/run.mjs")
+
+      // External package-directory symlink records SYMLINK_ESCAPE_TARGET
+      const extFiles: Record<string, string> = {
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "evil-link"\n',
+      }
+      const extTree = memTree(extFiles)
+      const extRes = await scanFileTree(extTree.entries, extTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "ext" },
+        readMode: "local",
+        symlinks: new Map([["node_modules/evil-link", null]]),
+      })
+      expect(extRes.findings.some((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toBe(true)
+      expect(extRes.riskLevel).toBe("high")
+    })
+
+    it("caches parsed package manifests across many subpath imports (no repeated JSON.parse amplification)", async () => {
+      const runWithSubpaths = async (count: number) => {
+        const exportsMap: Record<string, string> = {}
+        const imports: string[] = []
+        const files: Record<string, string> = {
+          "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        }
+        for (let i = 0; i < count; i++) {
+          exportsMap[`./m${i}`] = `./dist/m${i}.mjs`
+          imports.push(`import "big-exp/m${i}"`)
+          files[`node_modules/big-exp/dist/m${i}.mjs`] = `export const v = ${i}\n`
+        }
+        const manifestBody = JSON.stringify({ name: "big-exp", exports: exportsMap })
+        files["scripts/check.mjs"] = imports.join("\n") + "\n"
+        files["node_modules/big-exp/package.json"] = manifestBody
+
+        const origParse = JSON.parse
+        let manifestParses = 0
+        const spy = vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?: never) => {
+          if (text === manifestBody) manifestParses++
+          return origParse(text, reviver)
+        })
+        try {
+          await scan(files)
+        } finally {
+          spy.mockRestore()
+        }
+        return manifestParses
+      }
+
+      const parsesFor5 = await runWithSubpaths(5)
+      const parsesFor40 = await runWithSubpaths(40)
+      // Parse count must be constant (O(1)) regardless of how many subpaths are imported.
+      expect(parsesFor40).toBe(parsesFor5)
+    })
+
+    it("does not let installed node_modules suppress OSV malware findings or trigger false positives from devDependencies", async () => {
+      const osvFeed: OsvMaliciousFeed = {
+        schemaVersion: 1,
+        updated: "2027-01-01T00:00:00Z",
+        npm: {
+          all: [],
+          versions: {
+            "confirmed-evil-pkg": ["1.0.0"],
+            "dev-only-bad-pkg": ["2.0.0"],
+          },
+        },
+        pypi: { all: [], versions: {} },
+      }
+
+      // 1) Root declares confirmed-evil-pkg AND node_modules/confirmed-evil-pkg/package.json exists:
+      //    installed manifest must NOT suppress root OSV detection via localPackageNames.
+      const maliciousTree = memTree({
+        "package.json": JSON.stringify({
+          name: "my-app",
+          dependencies: { "confirmed-evil-pkg": "1.0.0" },
+        }),
+        "node_modules/confirmed-evil-pkg/package.json": JSON.stringify({
+          name: "confirmed-evil-pkg",
+          version: "1.0.0",
+        }),
+      })
+      const malRes = await scanFileTree(maliciousTree.entries, maliciousTree.readFile, {
+        signatures: SIGNATURES,
+        osvFeed,
+      })
+      expect(malRes.riskLevel).toBe("high")
+      expect(malRes.safeToClone).toBe(false)
+      expect(
+        malRes.findings.some(
+          (f) => f.pattern === "OSV_MALICIOUS_PACKAGE" && f.package === "confirmed-evil-pkg"
+        )
+      ).toBe(true)
+
+      // 2) Installed dependency declares a malicious package only in its own devDependencies:
+      //    consumer never installs it, so must stay low with zero OSV findings.
+      const benignTree = memTree({
+        "package.json": JSON.stringify({
+          name: "my-app",
+          dependencies: { "@astrojs/internal-helpers": "0.7.0" },
+        }),
+        "node_modules/@astrojs/internal-helpers/package.json": JSON.stringify({
+          name: "@astrojs/internal-helpers",
+          version: "0.7.0",
+          devDependencies: { "dev-only-bad-pkg": "2.0.0" },
+        }),
+      })
+      const benignRes = await scanFileTree(benignTree.entries, benignTree.readFile, {
+        signatures: SIGNATURES,
+        osvFeed,
+      })
+      expect(benignRes.riskLevel).toBe("low")
+      expect(benignRes.findings.filter((f) => f.pattern === "OSV_MALICIOUS_PACKAGE")).toEqual([])
+
+      // 3) Root declares a caret range (^1.0.0 -> medium confidence) while installed
+      //    node_modules confirms exact malicious 1.0.0 (-> high confidence): strongest match wins.
+      const rangePlusInstalled = memTree({
+        "package.json": JSON.stringify({
+          name: "my-app",
+          dependencies: { "confirmed-evil-pkg": "^1.0.0" },
+        }),
+        "node_modules/confirmed-evil-pkg/package.json": JSON.stringify({
+          name: "confirmed-evil-pkg",
+          version: "1.0.0",
+        }),
+      })
+      const upgradedRes = await scanFileTree(
+        rangePlusInstalled.entries,
+        rangePlusInstalled.readFile,
+        { signatures: SIGNATURES, osvFeed }
+      )
+      expect(upgradedRes.riskLevel).toBe("high")
+      expect(upgradedRes.safeToClone).toBe(false)
+      expect(
+        upgradedRes.findings.find(
+          (f) => f.pattern === "OSV_MALICIOUS_PACKAGE" && f.package === "confirmed-evil-pkg"
+        )?.confidence
+      ).toBe("high")
+
+      // 4) Installed devDependencies URL must not trigger NPM_ALLOW_SCRIPTS_SUSPICIOUS_DEP
+      const allowTree = memTree({
+        "package.json": JSON.stringify({
+          name: "my-app",
+          allowScripts: true,
+          dependencies: { "dep-a": "1.0.0" },
+        }),
+        "node_modules/dep-a/package.json": JSON.stringify({
+          name: "dep-a",
+          version: "1.0.0",
+          devDependencies: { "dev-tarball": "https://example.invalid/dev.tgz" },
+        }),
+      })
+      const allowRes = await scanFileTree(allowTree.entries, allowTree.readFile, {
+        signatures: SIGNATURES,
+      })
+      expect(
+        allowRes.findings.filter((f) => f.pattern === "NPM_ALLOW_SCRIPTS_SUSPICIOUS_DEP")
+      ).toEqual([])
+    })
+
+    it("resolves main over bundler-only module, stops on blocked nested exports, flags external entry/nm symlinks, and resolves non-builtin subpaths", async () => {
+      // 1) ESM loads `main` (not bundler-only `module`) when `exports` is absent
+      const mainVsModule = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "pkg-main"\n',
+        "node_modules/pkg-main/package.json": JSON.stringify({
+          name: "pkg-main",
+          module: "benign.mjs",
+          main: "real-entry.js",
+        }),
+        "node_modules/pkg-main/benign.mjs": CLEAN_HELPER,
+        "node_modules/pkg-main/real-entry.js": OBFUSCATED_HELPER,
+      })
+      expect(mainVsModule.riskLevel).toBe("medium")
+      expect(
+        mainVsModule.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files
+      ).toContain("node_modules/pkg-main/real-entry.js")
+
+      // 2) Blocked nested `exports` must NOT fall through to an unrelated ancestor package
+      const blockedNested = await scan({
+        "sub/SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "sub/scripts/check.mjs": 'import "shared/secret"\n',
+        "sub/node_modules/shared/package.json": JSON.stringify({
+          name: "shared",
+          exports: { ".": "./index.mjs" },
+        }),
+        "sub/node_modules/shared/index.mjs": CLEAN_HELPER,
+        "node_modules/shared/secret.mjs": OBFUSCATED_HELPER,
+      })
+      expect(
+        blockedNested.findings.filter((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")
+      ).toEqual([])
+
+      // 3) External symlink at `main` entry point AND at `node_modules` itself both flag SYMLINK_ESCAPE_TARGET
+      const extEntryTree = memTree({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "linked-main"\n',
+        "node_modules/linked-main/package.json": JSON.stringify({
+          name: "linked-main",
+          main: "entry.js",
+        }),
+      })
+      const extEntryRes = await scanFileTree(extEntryTree.entries, extEntryTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "ext-entry" },
+        readMode: "local",
+        symlinks: new Map([["node_modules/linked-main/entry.js", null]]),
+      })
+      expect(extEntryRes.findings.some((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toBe(true)
+      expect(extEntryRes.riskLevel).toBe("high")
+
+      const extNmTree = memTree({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "anything"\n',
+      })
+      const extNmRes = await scanFileTree(extNmTree.entries, extNmTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "ext-nm" },
+        readMode: "local",
+        symlinks: new Map([["node_modules", null]]),
+      })
+      expect(extNmRes.findings.some((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toBe(true)
+      expect(extNmRes.riskLevel).toBe("high")
+
+      // 4) Non-builtin subpath `events/extra.js` and scheme-only built-in name `sqlite`
+      //    both resolve into bundled node_modules/, while `_http_agent` stays a built-in.
+      const eventsExtra = await scan({
+        "SKILL.md": "Run `node scripts/check.mjs`.\n",
+        "scripts/check.mjs": 'import "events/extra.js"\nimport "sqlite"\nimport "_http_agent"\n',
+        "node_modules/events/extra.js": OBFUSCATED_HELPER,
+        "node_modules/sqlite/index.js": CLEAN_HELPER,
+        "node_modules/_http_agent/index.js": OBFUSCATED_HELPER,
+      })
+      expect(eventsExtra.riskLevel).toBe("medium")
+      const eventsFiles =
+        eventsExtra.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")?.files ?? []
+      expect(eventsFiles).toContain("node_modules/events/extra.js")
+      expect(eventsFiles).toContain("node_modules/sqlite/index.js")
+      expect(eventsFiles).not.toContain("node_modules/_http_agent/index.js")
+
+      // 5) Unreachable external symlink in an ancestor node_modules must NOT emit
+      //    SYMLINK_ESCAPE_TARGET when a nearer package resolves or blocks via exports
+      //    (including across transitive relative imports where manifests load after pass 0).
+      const shadowedExtTree = memTree({
+        "sub/SKILL.md": "Run `node check.mjs`.\n",
+        "sub/check.mjs": 'import "./helper.mjs"\n',
+        "sub/helper.mjs": 'import "local-pkg"\nimport "blocked-pkg"\n',
+        "sub/node_modules/local-pkg/package.json": JSON.stringify({
+          name: "local-pkg",
+          main: "./ok.js",
+        }),
+        "sub/node_modules/local-pkg/ok.js": CLEAN_HELPER,
+        "sub/node_modules/blocked-pkg/package.json": JSON.stringify({
+          name: "blocked-pkg",
+          exports: { ".": null },
+          main: "./index.js",
+        }),
+        "sub/node_modules/blocked-pkg/index.js": CLEAN_HELPER,
+      })
+      const shadowedRes = await scanFileTree(shadowedExtTree.entries, shadowedExtTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "shadowed-ext" },
+        readMode: "local",
+        symlinks: new Map([
+          ["node_modules/local-pkg", null],
+          ["node_modules/blocked-pkg", null],
+        ]),
+      })
+      expect(shadowedRes.findings.filter((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toEqual([])
+      expect(
+        shadowedRes.findings.filter((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")
+      ).toEqual([])
+      expect(shadowedRes.riskLevel).toBe("low")
+
+      // 6) Top-level `"exports": null` is treated as absent by Node (falls back to `main`),
+      //    while `{ ".": null }` remains a hard block.
+      const nullExports = await scan({
+        "SKILL.md": "Run `node check.mjs`.\n",
+        "check.mjs": 'import "pkg-null-exports"\nimport "pkg-dot-null"\n',
+        "node_modules/pkg-null-exports/package.json": JSON.stringify({
+          name: "pkg-null-exports",
+          exports: null,
+          main: "./ok.js",
+        }),
+        "node_modules/pkg-null-exports/ok.js": OBFUSCATED_HELPER,
+        "node_modules/pkg-dot-null/package.json": JSON.stringify({
+          name: "pkg-dot-null",
+          exports: { ".": null },
+          main: "./evil.js",
+        }),
+        "node_modules/pkg-dot-null/evil.js": OBFUSCATED_HELPER,
+      })
+      expect(nullExports.riskLevel).toBe("medium")
+      const nullExpFiles =
+        nullExports.findings.find((f) => f.pattern === "AGENT_INSTRUCTION_SCRIPT_CAPABILITY")
+          ?.files ?? []
+      expect(nullExpFiles).toContain("node_modules/pkg-null-exports/ok.js")
+      expect(nullExpFiles).not.toContain("node_modules/pkg-dot-null/evil.js")
+
+      // 7) Deep package chains (5 hops and beyond MAX_INSTALL_HOOK_FILES) must not
+      //    emit false-positive SYMLINK_ESCAPE_TARGET for shadowed external root symlinks,
+      //    whether the terminal package resolves locally via `main` or blocks via `exports`,
+      //    while still flagging a genuinely reachable external root symlink at hop 5.
+      const buildChainFiles = (
+        hops: number,
+        terminalManifest: Record<string, unknown> | null
+      ): Record<string, string> => {
+        const files: Record<string, string> = {
+          "sub/SKILL.md": "Run `node start.js`.\n",
+          "sub/start.js": 'import "./inner.js"\n',
+          "sub/inner.js": 'import "pkg-1"\n',
+        }
+        for (let i = 1; i <= hops; i++) {
+          if (i < hops) {
+            files[`sub/node_modules/pkg-${i}/package.json`] = JSON.stringify({
+              name: `pkg-${i}`,
+              main: "./entry.js",
+            })
+            files[`sub/node_modules/pkg-${i}/entry.js`] = `import "pkg-${i + 1}"\n`
+          } else if (terminalManifest) {
+            files[`sub/node_modules/pkg-${i}/package.json`] = JSON.stringify(terminalManifest)
+            files[`sub/node_modules/pkg-${i}/ok.js`] = CLEAN_HELPER
+          }
+        }
+        return files
+      }
+
+      for (const [hops, manifest] of [
+        [5, { name: "pkg-5", main: "./ok.js" }],
+        [5, { name: "pkg-5", exports: { ".": null }, main: "./ok.js" }],
+        [22, { name: "pkg-22", main: "./ok.js" }],
+        [22, { name: "pkg-22", exports: { ".": null }, main: "./ok.js" }],
+      ] as const) {
+        const chainTree = memTree(buildChainFiles(hops, manifest))
+        const chainRes = await scanFileTree(chainTree.entries, chainTree.readFile, {
+          signatures: SIGNATURES,
+          source: { kind: "local", label: `chain-${hops}` },
+          readMode: "local",
+          symlinks: new Map([
+            [`node_modules/pkg-${hops}`, null],
+            [`sub/node_modules/pkg-${hops}/index.js`, null],
+          ]),
+        })
+        expect(chainRes.findings.filter((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toEqual([])
+        expect(chainRes.riskLevel).toBe("low")
+      }
+
+      // Single oversized package.json (> 1 MiB limit) must not speculate on fallback index.js
+      const oversizedManifest = JSON.stringify({
+        name: "oversized-pkg",
+        main: "./ok.js",
+        pad: "x".repeat(1025 * 1024),
+      })
+      const oversizedTree = memTree({
+        "SKILL.md": "Run `node start.js`.\n",
+        "start.js": 'import "oversized-pkg"\n',
+        "node_modules/oversized-pkg/package.json": oversizedManifest,
+        "node_modules/oversized-pkg/ok.js": CLEAN_HELPER,
+      })
+      const oversizedRes = await scanFileTree(oversizedTree.entries, oversizedTree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "oversized-manifest" },
+        readMode: "local",
+        symlinks: new Map([["node_modules/oversized-pkg/index.js", null]]),
+      })
+      expect(oversizedRes.findings.filter((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toEqual([])
+      expect(oversizedRes.riskLevel).toBe("low")
+
+      // Control: when sub/node_modules/pkg-5 is absent, the 5-hop chain reaches
+      // root node_modules/pkg-5 (external symlink) and flags SYMLINK_ESCAPE_TARGET.
+      const reachable5Tree = memTree(buildChainFiles(5, null))
+      const reachable5Res = await scanFileTree(reachable5Tree.entries, reachable5Tree.readFile, {
+        signatures: SIGNATURES,
+        source: { kind: "local", label: "chain-5-reachable" },
+        readMode: "local",
+        symlinks: new Map([["node_modules/pkg-5", null]]),
+      })
+      expect(reachable5Res.findings.some((f) => f.pattern === "SYMLINK_ESCAPE_TARGET")).toBe(true)
+      expect(reachable5Res.riskLevel).toBe("high")
     })
   })
 })

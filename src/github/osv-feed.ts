@@ -132,11 +132,11 @@ export function matchOsvFeed(
 ): GitHubFinding[] {
   const index = indexFeed(feed)
   const findings: GitHubFinding[] = []
-  const reported = new Set<string>()
+  const reported = new Map<string, number>()
   for (const dependency of dependencies) {
     const { ecosystem, name, spec, file } = dependency
     const key = `${ecosystem}:${name}`
-    if (reported.has(key) || alreadyFlagged.has(name) || localPackageNames.has(name)) continue
+    if (alreadyFlagged.has(name) || localPackageNames.has(name)) continue
     if (ecosystem === "npm" && LOCAL_OR_URL_SPEC.test(spec.trim())) continue
     const ecosystemIndex = index[ecosystem]
     const lookup = ecosystem === "pypi" ? normalizePypiName(name) : name
@@ -144,12 +144,18 @@ export function matchOsvFeed(
     const affected = ecosystemIndex.versions.get(lookup)
     const match = everyVersion ? "exact" : affected ? declaredMatch(spec, affected) : null
     if (!match) continue
-    reported.add(key)
+    const confidence: "high" | "medium" = match === "exact" ? "high" : "medium"
+    const existingIdx = reported.get(key)
+    if (existingIdx !== undefined) {
+      // Keep the strongest confidence match per package (e.g. a confirmed
+      // installed exact version must upgrade an earlier range-only match).
+      if (confidence !== "high" || findings[existingIdx]!.confidence === "high") continue
+    }
     const registry = ecosystem === "npm" ? "npm" : "PyPI"
-    findings.push({
+    const finding: GitHubFinding = {
       severity: "critical",
       // A caret/tilde/>= range may resolve past the malicious versions.
-      confidence: match === "exact" ? "high" : "medium",
+      confidence,
       type: "SUSPICIOUS_DEPENDENCY",
       pattern: "OSV_MALICIOUS_PACKAGE",
       file,
@@ -159,7 +165,13 @@ export function matchOsvFeed(
         `☠️ The OpenSSF malicious-packages project lists "${name}" as malicious` +
         (everyVersion ? "" : ` in the version this repo declares (${spec.trim()})`) +
         `. Installing it runs the attacker's code. Details: https://osv.dev/list?ecosystem=${registry}&q=${encodeURIComponent(name)}`,
-    })
+    }
+    if (existingIdx !== undefined) {
+      findings[existingIdx] = finding
+    } else {
+      reported.set(key, findings.length)
+      findings.push(finding)
+    }
   }
   return findings
 }
@@ -192,10 +204,26 @@ export function resolveNpmAlias(name: string, spec: string): { name: string; spe
   return { name: target.slice(0, at), spec: target.slice(at + 1) }
 }
 
-/** Dependencies a package.json declares (all dependency sections). */
-export function npmDependencies(pkg: Record<string, unknown>, file: string): DeclaredDependency[] {
+/** Dependencies a package.json declares (optionally excluding devDependencies or including the package itself). */
+export function npmDependencies(
+  pkg: Record<string, unknown>,
+  file: string,
+  options: { includeDevDependencies?: boolean; includeSelf?: boolean } = {}
+): DeclaredDependency[] {
   const out: DeclaredDependency[] = []
-  for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+  if (options.includeSelf && typeof pkg.name === "string" && pkg.name.trim()) {
+    out.push({
+      ecosystem: "npm",
+      name: pkg.name.trim(),
+      spec: typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "*",
+      file,
+    })
+  }
+  const sections =
+    options.includeDevDependencies === false
+      ? ["dependencies", "optionalDependencies", "peerDependencies"]
+      : ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+  for (const section of sections) {
     const deps = pkg[section]
     if (!deps || typeof deps !== "object") continue
     for (const [key, raw] of Object.entries(deps as Record<string, unknown>)) {

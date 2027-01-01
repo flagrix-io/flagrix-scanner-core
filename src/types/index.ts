@@ -9,6 +9,7 @@ export type RiskLevel = "low" | "medium" | "high"
 
 export interface RiskFactor {
   factor: string
+  pattern?: string
   weight: number
   description: string
 }
