@@ -105,7 +105,11 @@ export function getRiskLevel(
     return "high"
   }
   if (score < RISK_THRESHOLDS.low) {
-    return findings?.some((f) => raisesExecutedConfigFloor(f, executedConfig)) ? "medium" : "low"
+    return findings?.some(
+      (f) => raisesExecutedConfigFloor(f, executedConfig) || raisesTargetedMediumFloor(f)
+    )
+      ? "medium"
+      : "low"
   }
   if (score < RISK_THRESHOLDS.high) return "medium"
   return "high"
@@ -183,9 +187,41 @@ export function raisesExecutedConfigFloor(
 }
 
 /**
+ * Targeted medium-verdict floor for specific high-severity findings that sit
+ * in non-executed files (such as `SKILL.md`, `README.md`, or CI workflows) and
+ * would otherwise score under the global `0.30` medium threshold (`0.25` for a
+ * single high/high finding or `0.15` for high/medium) and exit `0` (`low`).
+ *
+ * Keeping this explicit and narrow avoids lowering the global `0.30` medium
+ * threshold (which previously caused clean-repo regressions).
+ */
+const TARGETED_MEDIUM_FLOOR_HIGH_CONFIDENCE_RULES: ReadonlySet<string> = new Set([
+  "AGENT_INSTRUCTION_SCRIPT_CAPABILITY",
+])
+const TARGETED_MEDIUM_FLOOR_RULES: ReadonlySet<string> = new Set([
+  "AI_INSTRUCTION_INJECTION_HTML_COMMENT",
+  "ENCODED_SHELL_ONELINER",
+  "GHA_SECRETS_DUMP",
+])
+
+export function raisesTargetedMediumFloor(finding: GitHubFinding): boolean {
+  if (finding.severity !== "high" && finding.severity !== "critical") return false
+  const pattern = finding.pattern?.trim()
+  if (!pattern) return false
+  const confidence = finding.confidence ?? "high"
+  if (TARGETED_MEDIUM_FLOOR_HIGH_CONFIDENCE_RULES.has(pattern)) {
+    return confidence === "high"
+  }
+  if (TARGETED_MEDIUM_FLOOR_RULES.has(pattern)) {
+    return confidence !== "low"
+  }
+  return false
+}
+
+/**
  * Return the executed-config files that raised a `< low` score to `"medium"`,
- * or `null` when the score (or a critical-high floor) already determined the
- * verdict.
+ * or `null` when the score (or a critical-high floor or targeted medium floor)
+ * already determined the verdict.
  */
 export function getExecutedConfigFloor(
   score: number,
@@ -199,6 +235,9 @@ export function getExecutedConfigFloor(
     if (finding.file && raisesExecutedConfigFloor(finding, executedConfig)) {
       files.add(finding.file)
     }
+  }
+  if (files.size === 0 && findings.some((f) => raisesTargetedMediumFloor(f))) {
+    return null
   }
   return { files: [...files] }
 }

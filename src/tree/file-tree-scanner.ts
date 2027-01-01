@@ -446,7 +446,7 @@ export function extractInstructionScriptTargets(commands: string, base: string):
   for (const match of commands.matchAll(SHELL_RELATIVE_SCRIPT)) {
     if (!DIRECT_SCRIPT_PATH.test(match[1]!)) continue
     const path = resolveRepoPath(base, match[1]!)
-    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+    if (path) targets.add(path)
   }
   return [...targets]
 }
@@ -891,7 +891,8 @@ function extractCommandTargetsWithMode(
   configPath: string,
   fromRoot: boolean,
   explicitBase?: string,
-  rawJson?: boolean
+  rawJson?: boolean,
+  allowNodeModules = false
 ): string[] {
   const gitRootDir = fromRoot ? configPath.match(GIT_ROOT_DIR_CONFIG) : null
   const base =
@@ -907,7 +908,7 @@ function extractCommandTargetsWithMode(
   const targets = new Set<string>()
   for (const raw of extractRawCommandTargets(content, configPath, fromRoot, rawJson)) {
     const path = resolveRepoPath(base, raw)
-    if (path && !/(?:^|\/)node_modules\//.test(path)) targets.add(path)
+    if (path && (allowNodeModules || !/(?:^|\/)node_modules\//.test(path))) targets.add(path)
   }
   return [...targets]
 }
@@ -3424,7 +3425,7 @@ export async function scanFileTree(
           for (const dir of dirs) {
             const fromCommands = new Set([
               ...extractInstructionScriptTargets(commands, dir),
-              ...extractCommandTargets(commands, fileMatchPath, false, dir),
+              ...extractCommandTargetsWithMode(commands, fileMatchPath, false, dir, undefined, true),
             ])
             for (const target of fromCommands) {
               // Only the skill folder's own scripts: a path that is not
@@ -3553,6 +3554,7 @@ export async function scanFileTree(
         runDepChecks: boolean,
         runLifecycleChecks: boolean
       ) => {
+        const inNodeModules = isUnderNodeModules(manifestPath)
         try {
           const pkg = JSON.parse(content) as Record<string, unknown>
           try {
@@ -3565,8 +3567,13 @@ export async function scanFileTree(
             // Workspaces only change wording; never stop the scan for them.
           }
           if (runDepChecks) {
-            if (typeof pkg.name === "string") localPackageNames.add(pkg.name)
-            declaredDependencies.push(...npmDependencies(pkg, manifestPath))
+            if (!inNodeModules && typeof pkg.name === "string") localPackageNames.add(pkg.name)
+            declaredDependencies.push(
+              ...npmDependencies(pkg, manifestPath, {
+                includeDevDependencies: !inNodeModules,
+                includeSelf: inNodeModules,
+              })
+            )
           }
           if (pkgRoot !== null) {
             const scriptsMap = new Map<string, string>()
@@ -3581,10 +3588,16 @@ export async function scanFileTree(
           // Invalid JSON: nothing to match.
         }
         if (runDepChecks) {
-          const pkgFindings = await scanPackageJson(content, maliciousPackages, manifestPath, offline)
+          const pkgFindings = await scanPackageJson(
+            content,
+            maliciousPackages,
+            manifestPath,
+            offline,
+            inNodeModules
+          )
           findings.push(...pkgFindings)
           patternsMatched += pkgFindings.length
-          dependenciesChecked += countDependencies(content)
+          dependenciesChecked += countDependencies(content, inNodeModules)
         }
 
         // A manifest under a test fixture declares lifecycle scripts because
@@ -3622,7 +3635,7 @@ export async function scanFileTree(
           if (runLifecycleChecks) {
             const allowPolicy = extractPackageAllowScripts(content, manifestPath)
             if (allowPolicy) allowScriptsPolicies.push(allowPolicy)
-            for (const dep of extractSuspiciousPackageDeps(content)) {
+            for (const dep of extractSuspiciousPackageDeps(content, inNodeModules)) {
               suspiciousSpecDeps.add(dep)
             }
           }
@@ -4025,16 +4038,27 @@ export async function scanFileTree(
       const canonical = source.kind !== "github"
       const names = new Set<string>()
       const byName = new Map<string, string[]>()
-      for (const path of [...blobsByPath.keys(), ...(symlinks?.keys() ?? [])]) {
+      const nodeModulesDirs = new Set<string>()
+      for (const path of blobsByPath.keys()) {
         const name = treeBaseName(path, canonical)
         names.add(name)
         const list = byName.get(name)
         if (list) list.push(path)
         else byName.set(name, [path])
+        recordNodeModulesDirs(path, nodeModulesDirs, canonical, false)
+      }
+      for (const path of symlinks?.keys() ?? []) {
+        const name = treeBaseName(path, canonical)
+        names.add(name)
+        const list = byName.get(name)
+        if (list) list.push(path)
+        else byName.set(name, [path])
+        recordNodeModulesDirs(path, nodeModulesDirs, canonical, true)
       }
       const tree: TreeNames = {
         names,
         byName,
+        nodeModulesDirs,
         canonical,
         resolverCalls: 0,
         symlinkBudgetSpent: () => symlinkLookupChars >= MAX_SYMLINK_LOOKUP_CHARS,
@@ -4056,6 +4080,69 @@ export async function scanFileTree(
       // With a truncated tree every path counts as present, so no filter.
       if (!treeTruncated) TREE_NAMES.set(blobExistsForInstallHooks, tree)
     }
+    const bareImportManifests = new Map<string, string>()
+    const parsedManifestCache = new Map<string, CachedPackageManifest>()
+    const checkedManifestKeys = new Set<string>()
+    let fetchedBareImportManifests = 0
+    const canonicalTree = source.kind !== "github"
+    const manifestLookupKey = (logicalPath: string) =>
+      canonicalTree ? canonicalizeRelPath(logicalPath) : logicalPath
+    const preloadBareImportManifests = async (paths: readonly string[]) => {
+      const treeInfo = TREE_NAMES.get(blobExists)
+      if (!treeInfo || treeInfo.nodeModulesDirs.size === 0) return
+      const pendingItems: Array<{ key: string; item: NormalizedTreeEntry }> = []
+      for (const scriptPath of paths) {
+        const content = scannedContent.get(scriptPath)
+        if (content === undefined) continue
+        const parsed = parseScriptRefs(scriptPath, content, scriptParseCache)
+        if (parsed.bareImports.length === 0) continue
+        const dir = dirOfPath(scriptPath)
+        const ancestors = nodeModulesAncestors(dir, treeInfo.nodeModulesDirs, canonicalTree)
+        if (ancestors.length === 0) continue
+        for (const ref of parsed.bareImports) {
+          const parsedSpec = parseBareSpecifier(ref.spec)
+          if (!parsedSpec) continue
+          for (const nmDir of ancestors) {
+            const pkgRoot = `${nmDir}/${parsedSpec.pkgName}`
+            const pkgJsonPath = `${pkgRoot}/package.json`
+            const key = manifestLookupKey(pkgJsonPath)
+            if (checkedManifestKeys.has(key)) continue
+            checkedManifestKeys.add(key)
+            // Silently preload manifests here; external-symlink diagnostics
+            // are deferred until closure resolution actually visits an ancestor.
+            const item = findBlob(pkgJsonPath)
+            if (!item) continue
+            const alreadyRead = readContentByPath.get(item.path)
+            if (alreadyRead !== undefined) {
+              if (bareImportManifests.size < MAX_CACHED_BARE_MANIFESTS) {
+                bareImportManifests.set(key, alreadyRead)
+                bareImportManifests.set(item.path, alreadyRead)
+              }
+              continue
+            }
+            if (fetchedBareImportManifests + pendingItems.length >= MAX_BARE_IMPORT_MANIFESTS) continue
+            if (item.size !== undefined && item.size > MAX_FILE_SIZE_BYTES) continue
+            pendingItems.push({ key, item })
+          }
+        }
+      }
+      if (pendingItems.length === 0) return
+      fetchedBareImportManifests += pendingItems.length
+      const reads = await mapPool(pendingItems, concurrency, (entry) => readEntry(entry.item))
+      for (let i = 0; i < pendingItems.length; i++) {
+        const res = reads[i]!
+        if (res.state === "read") {
+          bareImportManifests.set(pendingItems[i]!.key, res.content)
+          bareImportManifests.set(pendingItems[i]!.item.path, res.content)
+        }
+      }
+    }
+    const checkBareCandidate = (sourceFile: string, candidate: string) => {
+      if (!symlinks || symlinks.size === 0) return
+      const sym = resolveSymlinkPath(candidate)
+      if (sym.external) recordExternalSymlinkTarget(sourceFile, candidate)
+      else if (sym.depthExceeded) recordSymlinkDepthExceeded(sourceFile, candidate)
+    }
     for (let depth = 0; depth < MAX_INSTALL_HOOK_IMPORT_DEPTH && hasClosureRoots(); depth++) {
       let queuedMore = false
       const seenGroupKey = new Set<string>()
@@ -4066,14 +4153,53 @@ export async function scanFileTree(
           `${executed ? "x" : "i"}\n` + group.map((inv) => `${inv.workingDir ?? ""}\0${inv.target}`).join("\n")
         if (seenGroupKey.has(groupKey)) continue
         seenGroupKey.add(groupKey)
-        for (const path of localScriptClosureInvocations(
-          group,
-          scannedContent,
-          blobExists,
-          resolveBlobPathSilently,
-          projectRoots,
-          scriptParseCache
-        ).paths) {
+        await preloadBareImportManifests(group.map((inv) => inv.target))
+        let paths: string[] = []
+        let finalBareLookups: Array<[string, string]> = []
+        let manifestsStabilized = false
+        const trackBareLookups = Boolean(symlinks && symlinks.size > 0)
+        // Bound fixed-point manifest discovery by MAX_INSTALL_HOOK_FILES so
+        // deep already-read package chains stabilize without unbounded work.
+        for (let pass = 0; pass <= MAX_INSTALL_HOOK_FILES; pass++) {
+          const passLookups: Array<[string, string]> = []
+          paths = localScriptClosureInvocations(
+            group,
+            scannedContent,
+            blobExists,
+            resolveBlobPathSilently,
+            projectRoots,
+            scriptParseCache,
+            bareImportManifests,
+            parsedManifestCache,
+            trackBareLookups ? (sourceFile, candidate) => passLookups.push([sourceFile, candidate]) : undefined
+          ).paths
+          const manifestsBefore = bareImportManifests.size
+          await preloadBareImportManifests(paths)
+          if (bareImportManifests.size === manifestsBefore) {
+            finalBareLookups = passLookups
+            manifestsStabilized = true
+            break
+          }
+        }
+        if (trackBareLookups && !manifestsStabilized) {
+          const passLookups: Array<[string, string]> = []
+          paths = localScriptClosureInvocations(
+            group,
+            scannedContent,
+            blobExists,
+            resolveBlobPathSilently,
+            projectRoots,
+            scriptParseCache,
+            bareImportManifests,
+            parsedManifestCache,
+            (sourceFile, candidate) => passLookups.push([sourceFile, candidate])
+          ).paths
+          finalBareLookups = passLookups
+        }
+        for (const [sourceFile, candidate] of finalBareLookups) {
+          checkBareCandidate(sourceFile, candidate)
+        }
+        for (const path of paths) {
           // Reached from an install hook, hook or executed config: a test
           // file read as a test until now is analyzed again.
           if (executed) namedElsewhere.add(path)
@@ -4111,7 +4237,9 @@ export async function scanFileTree(
       blobExistsForInstallHooks,
       resolveBlobPathSilently,
       projectRoots,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     const gitHookCapFindings = evaluateGitHookCapabilities(
       gitHookEntries,
@@ -4119,7 +4247,9 @@ export async function scanFileTree(
       blobExists,
       resolveBlobPathSilently,
       projectRoots,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     findings.push(...gitHookCapFindings)
     patternsMatched += gitHookCapFindings.length
@@ -4130,7 +4260,9 @@ export async function scanFileTree(
       blobExists,
       resolveBlobPathSilently,
       projectRoots,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     findings.push(...gitConfigCapFindings)
     patternsMatched += gitConfigCapFindings.length
@@ -4142,7 +4274,9 @@ export async function scanFileTree(
       resolveBlobPathSilently,
       projectRoots,
       npmExtensionWorkingDirs,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     findings.push(...npmExtCapFindings)
     patternsMatched += npmExtCapFindings.length
@@ -4154,7 +4288,9 @@ export async function scanFileTree(
       blobExists,
       resolveBlobPathSilently,
       projectRoots,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     findings.push(...mcpComboFindings)
     patternsMatched += mcpComboFindings.length
@@ -4165,7 +4301,9 @@ export async function scanFileTree(
       blobExists,
       resolveBlobPathSilently,
       projectRoots,
-      scriptParseCache
+      scriptParseCache,
+      bareImportManifests,
+      parsedManifestCache
     )
     findings.push(...instructionFindings)
     patternsMatched += instructionFindings.length
@@ -4333,7 +4471,9 @@ export async function scanFileTree(
             blobExistsForInstallHooks,
             resolveBlobPathSilently,
             projectRoots,
-            scriptParseCache
+            scriptParseCache,
+            bareImportManifests,
+            parsedManifestCache
           ).paths,
       })
     } catch {
@@ -4373,6 +4513,7 @@ export async function scanFileTree(
       // consumers can render a deduction breakdown that reconciles.
       factors: calculateSignalContributions(findings).map((c) => ({
         factor: c.finding.type,
+        ...(c.finding.pattern ? { pattern: c.finding.pattern } : {}),
         weight: c.weight,
         description: c.findingCount > 1
           ? `${c.finding.description} (strongest of ${c.findingCount} matches counted once)`
@@ -4416,22 +4557,44 @@ async function scanPackageJson(
   content: string,
   maliciousPackages: MaliciousPackage[],
   filePath: string,
-  offline = true
+  offline = true,
+  inNodeModules = false
 ): Promise<GitHubFinding[]> {
   const findings: GitHubFinding[] = []
 
   try {
     const pkg = JSON.parse(content)
+    // Installed third-party manifests under `node_modules/` never install their
+    // own `devDependencies` into the consuming project; check their runtime
+    // dependencies plus the installed package itself against curated rules.
+    const rawDeps = inNodeModules
+      ? { ...pkg.dependencies, ...pkg.optionalDependencies }
+      : { ...pkg.dependencies, ...pkg.devDependencies }
     // Resolve `"alias": "npm:real-package@range"` to what npm installs before
     // any name is checked. The alias key is a local name of the repo's own
     // choosing, so matching it both reports packages the repo never installs
     // and misses the ones it does — see resolveNpmAlias.
     const allDeps = Object.fromEntries(
-      Object.entries({ ...pkg.dependencies, ...pkg.devDependencies }).map(([key, raw]) => {
+      Object.entries(rawDeps).map(([key, raw]) => {
         const { name, spec } = resolveNpmAlias(key, typeof raw === "string" ? raw : "")
         return [name, spec]
       })
     )
+    if (inNodeModules && typeof pkg.name === "string" && pkg.name.trim()) {
+      const selfName = pkg.name.trim()
+      const selfVersion = typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "*"
+      const malicious = maliciousPackages.find((m) => m.name === selfName)
+      if (malicious && isAffectedPackageVersion(malicious, selfVersion)) {
+        findings.push({
+          severity: malicious.severity as GitHubFinding["severity"],
+          confidence: "high",
+          type: "SUSPICIOUS_DEPENDENCY",
+          file: filePath,
+          package: selfName,
+          description: `Known malicious package: ${selfName}`,
+        })
+      }
+    }
 
     // Typosquat candidates each need a download count from npm so popular
     // legitimate packages (`preact`, `bcryptjs`, `recast`) are not flagged.
@@ -4900,7 +5063,652 @@ export function localImportPaths(content: string): string[] {
 }
 const LOCAL_SHELL_INCLUDE =
   /(?:^|[\n;&|])[ \t]*(?:source|\.)[ \t]+["']?(\.{1,2}\/[^\s"'`&|;<>()]+)["']?/g
-const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/index.js", "/index.mjs", "/index.ts"]
+const IMPORT_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", "/index.js", "/index.mjs", "/index.cjs", "/index.ts"]
+
+const MAX_BARE_IMPORTS_PER_FILE = 128
+const MAX_BARE_IMPORT_MANIFESTS = 32
+const MAX_CACHED_BARE_MANIFESTS = 512
+const MAX_NODE_MODULES_WALK_DEPTH = 16
+const MAX_IMPORT_CLAUSE_SCAN = 4096
+const VALID_SCOPED_BARE_SPEC = /^@[a-z0-9._-]+\/[a-z0-9._-]+(?:\/[a-zA-Z0-9._/-]+)?$/i
+const VALID_UNSCOPED_BARE_SPEC = /^[a-z0-9._-]+(?:\/[a-zA-Z0-9._/-]+)?$/i
+
+// Static, runtime-independent set of bare Node.js built-in specifiers
+// (`module.isBuiltin(spec)` without `node:` prefix). Scheme-only built-ins
+// like `node:sqlite`, `node:sea`, and `node:test` are excluded here because
+// bare `import "sqlite"` resolves to `node_modules/sqlite`.
+const NODE_BUILTIN_MODULES: ReadonlySet<string> = new Set([
+  "_http_agent",
+  "_http_client",
+  "_http_common",
+  "_http_incoming",
+  "_http_outgoing",
+  "_http_server",
+  "_stream_duplex",
+  "_stream_passthrough",
+  "_stream_readable",
+  "_stream_transform",
+  "_stream_wrap",
+  "_stream_writable",
+  "_tls_common",
+  "_tls_wrap",
+  "assert",
+  "assert/strict",
+  "async_hooks",
+  "buffer",
+  "child_process",
+  "cluster",
+  "console",
+  "constants",
+  "crypto",
+  "dgram",
+  "diagnostics_channel",
+  "dns",
+  "dns/promises",
+  "domain",
+  "events",
+  "fs",
+  "fs/promises",
+  "http",
+  "http2",
+  "https",
+  "inspector",
+  "inspector/promises",
+  "module",
+  "net",
+  "os",
+  "path",
+  "path/posix",
+  "path/win32",
+  "perf_hooks",
+  "process",
+  "punycode",
+  "querystring",
+  "readline",
+  "readline/promises",
+  "repl",
+  "stream",
+  "stream/consumers",
+  "stream/promises",
+  "stream/web",
+  "string_decoder",
+  "sys",
+  "timers",
+  "timers/promises",
+  "tls",
+  "trace_events",
+  "tty",
+  "url",
+  "util",
+  "util/types",
+  "v8",
+  "vm",
+  "wasi",
+  "worker_threads",
+  "zlib",
+])
+
+export interface BareImportRef {
+  spec: string
+  kind: "esm" | "cjs"
+}
+
+function isUnderNodeModules(path: string): boolean {
+  return path
+    .replace(/\\/g, "/")
+    .split("/")
+    .some((segment) => canonicalizePathSegment(segment) === "node_modules")
+}
+
+function isValidBareSpecifier(raw: string): boolean {
+  if (!raw || raw.length > 256) return false
+  const ch0 = raw[0]!
+  if (ch0 === "." || ch0 === "/" || ch0 === "#" || ch0 === "\\") return false
+  if (raw.includes(":") || raw.includes("..") || raw.includes("//") || /[\s\0?#]/.test(raw)) return false
+  const valid = ch0 === "@" ? VALID_SCOPED_BARE_SPEC.test(raw) : VALID_UNSCOPED_BARE_SPEC.test(raw)
+  if (!valid) return false
+  const parts = raw.split("/")
+  for (const seg of parts) {
+    if (!seg || seg === "." || seg === "..") return false
+  }
+  if (NODE_BUILTIN_MODULES.has(raw)) return false
+  return true
+}
+
+function isIdentStart(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  )
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57)
+}
+
+/**
+ * Linear-time lexical extraction of bare JS/TS package imports preserving
+ * whether each import is ESM (`import`/`export`/`import()`) or CJS (`require()`).
+ * Skips comments, unrelated string/template literals, TypeScript type-only
+ * declarations (`import type` / `export type`), and Node.js built-ins.
+ */
+export function bareImportRefs(content: string): BareImportRef[] {
+  const refs: BareImportRef[] = []
+  const seen = new Set<string>()
+  const len = content.length
+
+  const record = (spec: string, kind: "esm" | "cjs") => {
+    if (!isValidBareSpecifier(spec)) return
+    const key = `${kind}\0${spec}`
+    if (seen.has(key)) return
+    seen.add(key)
+    refs.push({ spec, kind })
+  }
+
+  const skipWsAndComments = (pos: number): number => {
+    while (pos < len) {
+      const ch = content[pos]!
+      if (isRegexWhitespace(ch)) {
+        pos++
+        continue
+      }
+      if (ch === "/" && pos + 1 < len) {
+        const next = content[pos + 1]!
+        if (next === "/") {
+          pos += 2
+          while (pos < len && content[pos] !== "\n" && content[pos] !== "\r") pos++
+          continue
+        }
+        if (next === "*") {
+          pos += 2
+          while (pos + 1 < len && !(content[pos] === "*" && content[pos + 1] === "/")) pos++
+          pos = pos + 1 < len ? pos + 2 : len
+          continue
+        }
+      }
+      break
+    }
+    return pos
+  }
+
+  const readStringLiteral = (pos: number): { value: string; next: number } | null => {
+    if (pos >= len) return null
+    const quote = content[pos]!
+    if (quote !== "'" && quote !== '"') return null
+    let i = pos + 1
+    while (i < len) {
+      const ch = content[i]!
+      if (ch === "\\") {
+        i += 2
+        continue
+      }
+      if (ch === "\n" || ch === "\r") return null
+      if (ch === quote) {
+        return { value: content.slice(pos + 1, i), next: i + 1 }
+      }
+      i++
+    }
+    return null
+  }
+
+  const skipTemplateLiteral = (pos: number): number => {
+    let i = pos + 1
+    while (i < len) {
+      const ch = content[i]!
+      if (ch === "\\") {
+        i += 2
+        continue
+      }
+      if (ch === "`") return i + 1
+      i++
+    }
+    return len
+  }
+
+  // Scan an import/export clause after `import`/`export` up to `from <string>`.
+  const scanClauseToFrom = (start: number): { value: string; next: number } | null => {
+    let pos = start
+    const limit = Math.min(len, start + MAX_IMPORT_CLAUSE_SCAN)
+    let braceDepth = 0
+    while (pos < limit) {
+      pos = skipWsAndComments(pos)
+      if (pos >= limit) return null
+      const ch = content[pos]!
+      if (ch === "{") {
+        braceDepth++
+        pos++
+        continue
+      }
+      if (ch === "}") {
+        if (braceDepth > 0) braceDepth--
+        else return null
+        pos++
+        continue
+      }
+      if (ch === "," || ch === "*") {
+        pos++
+        continue
+      }
+      if (ch === ";" || ch === "(" || ch === ")" || ch === "=" || ch === "'") return null
+      if (ch === '"' || ch === "`") return null
+      const code = content.charCodeAt(pos)
+      if (!isIdentStart(code)) return null
+      const idStart = pos
+      pos++
+      while (pos < limit && isIdentPart(content.charCodeAt(pos))) pos++
+      if (braceDepth === 0 && content.slice(idStart, pos) === "from") {
+        const afterFrom = skipWsAndComments(pos)
+        const str = readStringLiteral(afterFrom)
+        if (str) return str
+        return null
+      }
+    }
+    return null
+  }
+
+  let prevNonWsChar = ""
+  let i = 0
+  while (i < len && refs.length < MAX_BARE_IMPORTS_PER_FILE) {
+    const ch = content[i]!
+    if (isRegexWhitespace(ch)) {
+      i++
+      continue
+    }
+    if (ch === "/" && i + 1 < len) {
+      const next = content[i + 1]!
+      if (next === "/") {
+        i += 2
+        while (i < len && content[i] !== "\n" && content[i] !== "\r") i++
+        continue
+      }
+      if (next === "*") {
+        i += 2
+        while (i + 1 < len && !(content[i] === "*" && content[i + 1] === "/")) i++
+        i = i + 1 < len ? i + 2 : len
+        continue
+      }
+    }
+    if (ch === "'" || ch === '"') {
+      const str = readStringLiteral(i)
+      i = str ? str.next : i + 1
+      prevNonWsChar = ch
+      continue
+    }
+    if (ch === "`") {
+      i = skipTemplateLiteral(i)
+      prevNonWsChar = "`"
+      continue
+    }
+    const code = content.charCodeAt(i)
+    if (!isIdentStart(code)) {
+      prevNonWsChar = ch
+      i++
+      continue
+    }
+    const wordStart = i
+    i++
+    while (i < len && isIdentPart(content.charCodeAt(i))) i++
+    const word = content.slice(wordStart, i)
+    const isMemberAccess = prevNonWsChar === "."
+    prevNonWsChar = word[word.length - 1]!
+
+    if (isMemberAccess) continue
+
+    if (word === "require") {
+      const after = skipWsAndComments(i)
+      if (content[after] === "(") {
+        const argPos = skipWsAndComments(after + 1)
+        const str = readStringLiteral(argPos)
+        if (str) {
+          const afterStr = skipWsAndComments(str.next)
+          if (content[afterStr] === ")") {
+            record(str.value, "cjs")
+            i = afterStr + 1
+            prevNonWsChar = ")"
+          }
+        }
+      }
+      continue
+    }
+
+    if (word === "import") {
+      const after = skipWsAndComments(i)
+      if (after >= len) break
+      const nextCh = content[after]!
+      if (nextCh === "(") {
+        const argPos = skipWsAndComments(after + 1)
+        const str = readStringLiteral(argPos)
+        if (str) {
+          const afterStr = skipWsAndComments(str.next)
+          if (content[afterStr] === ")" || content[afterStr] === ",") {
+            record(str.value, "esm")
+            i = afterStr + 1
+            prevNonWsChar = content[afterStr]!
+          }
+        }
+        continue
+      }
+      if (nextCh === "'" || nextCh === '"') {
+        const str = readStringLiteral(after)
+        if (str) {
+          record(str.value, "esm")
+          i = str.next
+          prevNonWsChar = nextCh
+        }
+        continue
+      }
+      // Skip TypeScript `import type { ... } from "p"` / `import type Foo from "p"`
+      // while still allowing `import type from "p"` (default binding named `type`).
+      if (
+        content.startsWith("type", after) &&
+        !isIdentPart(content.charCodeAt(after + 4) || 0)
+      ) {
+        const afterType = skipWsAndComments(after + 4)
+        const isDefaultImportNamedType =
+          content.startsWith("from", afterType) &&
+          !isIdentPart(content.charCodeAt(afterType + 4) || 0)
+        if (
+          !isDefaultImportNamedType &&
+          afterType < len &&
+          (content[afterType] === "{" ||
+            content[afterType] === "*" ||
+            isIdentStart(content.charCodeAt(afterType)))
+        ) {
+          const skipped = scanClauseToFrom(afterType)
+          if (skipped) {
+            i = skipped.next
+            prevNonWsChar = content[skipped.next - 1]!
+          }
+          continue
+        }
+      }
+      if (nextCh === "{" || nextCh === "*" || isIdentStart(content.charCodeAt(after))) {
+        const found = scanClauseToFrom(after)
+        if (found) {
+          record(found.value, "esm")
+          i = found.next
+          prevNonWsChar = content[found.next - 1]!
+        }
+      }
+      continue
+    }
+
+    if (word === "export") {
+      const after = skipWsAndComments(i)
+      if (after >= len) break
+      const nextCh = content[after]!
+      if (
+        content.startsWith("type", after) &&
+        !isIdentPart(content.charCodeAt(after + 4) || 0)
+      ) {
+        const afterType = skipWsAndComments(after + 4)
+        if (afterType < len && (content[afterType] === "{" || content[afterType] === "*")) {
+          const skipped = scanClauseToFrom(afterType)
+          if (skipped) {
+            i = skipped.next
+            prevNonWsChar = content[skipped.next - 1]!
+          }
+        }
+        continue
+      }
+      if (nextCh === "{" || nextCh === "*") {
+        const found = scanClauseToFrom(after)
+        if (found) {
+          record(found.value, "esm")
+          i = found.next
+          prevNonWsChar = content[found.next - 1]!
+        }
+      }
+    }
+  }
+  return refs
+}
+
+/**
+ * Bare JS/TS package specifiers imported via `import ... from 'pkg'`,
+ * `import 'pkg'`, `export ... from 'pkg'`, `import('pkg')`, or
+ * `require('pkg')`, extracted in linear time (bounded per file).
+ */
+export function bareImportSpecifiers(content: string): string[] {
+  const specs: string[] = []
+  const seen = new Set<string>()
+  for (const ref of bareImportRefs(content)) {
+    if (!seen.has(ref.spec)) {
+      seen.add(ref.spec)
+      specs.push(ref.spec)
+    }
+  }
+  return specs
+}
+
+function parseBareSpecifier(spec: string): { pkgName: string; subpath: string } | null {
+  if (!isValidBareSpecifier(spec)) return null
+  const parts = spec.split("/")
+  if (spec.startsWith("@")) {
+    if (parts.length < 2) return null
+    return { pkgName: `${parts[0]}/${parts[1]}`, subpath: parts.slice(2).join("/") }
+  }
+  return { pkgName: parts[0]!, subpath: parts.slice(1).join("/") }
+}
+
+function recordNodeModulesDirs(
+  path: string,
+  dirs: Set<string>,
+  canonical = false,
+  includeLeaf = false
+): void {
+  const segs = path.split("/")
+  const limit = includeLeaf ? segs.length : segs.length - 1
+  for (let i = 0; i < limit; i++) {
+    if (canonicalizePathSegment(segs[i]!) === "node_modules") {
+      const prefix = segs.slice(0, i + 1).join("/")
+      dirs.add(canonical ? canonicalizeRelPath(prefix) : prefix)
+    }
+  }
+}
+
+function nodeModulesAncestors(
+  dir: string,
+  existingDirs?: ReadonlySet<string>,
+  canonical = false
+): string[] {
+  const out: string[] = []
+  let current = dir
+  for (let step = 0; step < MAX_NODE_MODULES_WALK_DEPTH; step++) {
+    const nm = current ? `${current}/node_modules` : "node_modules"
+    const key = canonical ? canonicalizeRelPath(nm) : nm
+    if (!existingDirs || existingDirs.has(key)) out.push(nm)
+    if (current === "") break
+    const slash = current.lastIndexOf("/")
+    current = slash === -1 ? "" : current.slice(0, slash)
+  }
+  return out
+}
+
+interface ParsedPackageManifest {
+  hasExports: boolean
+  exportsField: unknown
+  main?: string
+  module?: string
+}
+
+interface CachedPackageManifest {
+  content: string
+  parsed: ParsedPackageManifest | null
+}
+
+function parsePackageManifest(
+  cacheKey: string,
+  manifestContent: string,
+  cache?: Map<string, CachedPackageManifest>
+): ParsedPackageManifest | null {
+  const cached = cache?.get(cacheKey)
+  if (cached && cached.content === manifestContent) return cached.parsed
+  let parsed: ParsedPackageManifest | null = null
+  try {
+    const obj = JSON.parse(manifestContent)
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      const rec = obj as Record<string, unknown>
+      parsed = {
+        // Node treats top-level `"exports": null` as absent (falls back to `main`),
+        // whereas nested `null` values like `{ ".": null }` remain explicit blocks.
+        hasExports:
+          Object.prototype.hasOwnProperty.call(rec, "exports") &&
+          rec.exports !== undefined &&
+          rec.exports !== null,
+        exportsField: rec.exports,
+        ...(typeof rec.main === "string" && rec.main.trim() ? { main: rec.main.trim() } : {}),
+        ...(typeof rec.module === "string" && rec.module.trim() ? { module: rec.module.trim() } : {}),
+      }
+    }
+  } catch {
+    parsed = null
+  }
+  cache?.set(cacheKey, { content: manifestContent, parsed })
+  return parsed
+}
+
+/**
+ * Validate a Node `exports` target: must be a relative `"./..."` path with no
+ * empty/`.`/`..`/`node_modules` segments, percent-encoded dot/slash tricks, or
+ * escapes outside `pkgRoot`.
+ */
+function resolveExportTarget(pkgRoot: string, rawTarget: string): string | null {
+  if (!rawTarget.startsWith("./") || rawTarget.length > 512) return null
+  if (/[\\\0]|%2e|%2f|%5c|\/\//i.test(rawTarget)) return null
+  const tail = rawTarget.slice(2)
+  if (!tail) return null
+  const segs = tail.split("/")
+  for (const seg of segs) {
+    if (!seg || seg === "." || seg === ".." || canonicalizePathSegment(seg) === "node_modules") {
+      return null
+    }
+  }
+  const resolved = resolveRepoPath(pkgRoot, rawTarget)
+  if (!resolved || !resolved.startsWith(`${pkgRoot}/`)) return null
+  return resolved
+}
+
+/** Validate legacy `main` / `module` target: must stay inside `pkgRoot`. */
+function resolveMainTarget(pkgRoot: string, rawTarget: string): string | null {
+  if (!rawTarget || rawTarget.length > 512 || rawTarget.includes("\0")) return null
+  const resolved = resolveRepoPath(pkgRoot, rawTarget)
+  if (!resolved) return null
+  if (resolved !== pkgRoot && !resolved.startsWith(`${pkgRoot}/`)) return null
+  return resolved
+}
+
+const ESM_EXPORT_CONDITIONS: ReadonlySet<string> = new Set(["import", "node", "default"])
+const CJS_EXPORT_CONDITIONS: ReadonlySet<string> = new Set(["require", "node", "default"])
+
+function resolveConditionalExportValue(
+  value: unknown,
+  conditions: ReadonlySet<string>,
+  out: string[],
+  depth = 0
+): boolean {
+  if (depth > 6 || out.length >= 8) return false
+  if (value === null) return true
+  if (typeof value === "string") {
+    if (value && !out.includes(value)) out.push(value)
+    return true
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (resolveConditionalExportValue(item, conditions, out, depth + 1)) return true
+    }
+    return false
+  }
+  if (value && typeof value === "object") {
+    for (const [cond, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (!conditions.has(cond)) continue
+      if (resolveConditionalExportValue(nested, conditions, out, depth + 1)) return true
+    }
+  }
+  return false
+}
+
+function extractPackageEntryPoints(
+  manifest: ParsedPackageManifest,
+  pkgRoot: string,
+  subpath: string,
+  kind: "esm" | "cjs"
+): { targets: string[]; allowFallback: boolean } {
+  const conditions = kind === "cjs" ? CJS_EXPORT_CONDITIONS : ESM_EXPORT_CONDITIONS
+  if (manifest.hasExports) {
+    const exp = manifest.exportsField
+    const rawTargets: string[] = []
+    if (typeof exp === "string") {
+      if (subpath === "") rawTargets.push(exp)
+    } else if (Array.isArray(exp)) {
+      if (subpath === "") resolveConditionalExportValue(exp, conditions, rawTargets)
+    } else if (exp && typeof exp === "object") {
+      const expObj = exp as Record<string, unknown>
+      const keys = Object.keys(expObj)
+      const isSubpathMap = keys.some((key) => key.startsWith("."))
+      if (!isSubpathMap) {
+        if (subpath === "") resolveConditionalExportValue(expObj, conditions, rawTargets)
+      } else {
+        const targetKey = subpath === "" ? "." : `./${subpath}`
+        if (Object.prototype.hasOwnProperty.call(expObj, targetKey)) {
+          resolveConditionalExportValue(expObj[targetKey], conditions, rawTargets)
+        } else {
+          // Bounded Node subpath pattern match (`./*`, `./lib/*.js`): longest
+          // prefix wins, then longest suffix.
+          let bestKey: string | null = null
+          let bestPrefixLen = -1
+          let bestSuffixLen = -1
+          let bestMatch = ""
+          for (const key of keys) {
+            const star = key.indexOf("*")
+            if (star === -1 || key.indexOf("*", star + 1) !== -1) continue
+            const prefix = key.slice(0, star)
+            const suffix = key.slice(star + 1)
+            if (
+              targetKey.length >= prefix.length + suffix.length &&
+              targetKey.startsWith(prefix) &&
+              targetKey.endsWith(suffix)
+            ) {
+              if (
+                prefix.length > bestPrefixLen ||
+                (prefix.length === bestPrefixLen && suffix.length > bestSuffixLen)
+              ) {
+                bestKey = key
+                bestPrefixLen = prefix.length
+                bestSuffixLen = suffix.length
+                bestMatch = targetKey.slice(prefix.length, targetKey.length - suffix.length)
+              }
+            }
+          }
+          if (bestKey !== null) {
+            const matchedTemplates: string[] = []
+            resolveConditionalExportValue(expObj[bestKey], conditions, matchedTemplates)
+            for (const tmpl of matchedTemplates) {
+              rawTargets.push(tmpl.replaceAll("*", bestMatch))
+            }
+          }
+        }
+      }
+    }
+    const resolved: string[] = []
+    for (const raw of rawTargets) {
+      if (raw.includes("*")) continue
+      const target = resolveExportTarget(pkgRoot, raw)
+      if (target && !resolved.includes(target)) resolved.push(target)
+    }
+    return { targets: resolved, allowFallback: false }
+  }
+
+  const targets: string[] = []
+  if (subpath === "" && manifest.main) {
+    // Node loads `main` (ignoring bundler-only `module` fields) when `exports` is absent.
+    const target = resolveMainTarget(pkgRoot, manifest.main)
+    if (target) targets.push(target)
+  }
+  return { targets, allowFallback: true }
+}
 
 function toProjectRootIndex(
   projectRoots?: ProjectRootIndex | readonly string[]
@@ -4913,6 +5721,7 @@ function toProjectRootIndex(
 
 interface ParsedScriptRefs {
   imports: string[]
+  bareImports: BareImportRef[]
   isShell: boolean
   shellIncludes: string[]
   rawCommands: string[]
@@ -4968,6 +5777,8 @@ interface TreeNames {
   names: Set<string>
   /** Tree paths (files and symlinks) by file name. */
   byName: Map<string, string[]>
+  /** Committed `node_modules` directory prefixes in this tree (empty for most repos). */
+  nodeModulesDirs: ReadonlySet<string>
   canonical: boolean
   /** Symlink and other-spelling lookups made so far in this scan. */
   resolverCalls: number
@@ -5096,6 +5907,7 @@ function parseScriptRefs(
   const cached = cache?.get(path)
   if (cached) return cached
   const imports = [...new Set(localImportPaths(content))]
+  const bareImports = bareImportRefs(content)
   const isShell = /\.sh$/i.test(path) || !path.includes(".") || content.startsWith("#!")
   let shellIncludes: string[] = []
   let rawCommands: string[] = []
@@ -5104,7 +5916,7 @@ function parseScriptRefs(
     shellIncludes = [...new Set([...cleaned.matchAll(LOCAL_SHELL_INCLUDE)].map((m) => m[1]!))]
     rawCommands = [...new Set(extractRawCommandTargets(cleaned, path, false, false))]
   }
-  const parsed: ParsedScriptRefs = { imports, isShell, shellIncludes, rawCommands }
+  const parsed: ParsedScriptRefs = { imports, bareImports, isShell, shellIncludes, rawCommands }
   cache?.set(path, parsed)
   return parsed
 }
@@ -5235,7 +6047,10 @@ function localScriptClosureInvocations(
   inRepository?: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>,
+  onBareCandidateLookup?: (sourceFile: string, candidate: string) => void
 ): ClosureResult {
   const rootIndex = toProjectRootIndex(projectRoots)
   const seenPaths = new Set<string>()
@@ -5390,6 +6205,106 @@ function localScriptClosureInvocations(
       lookups.size = contents.size
     }
 
+    if (
+      parsed.bareImports.length > 0 &&
+      (!treeInfo || treeInfo.nodeModulesDirs.size > 0)
+    ) {
+      const canonical = treeInfo?.canonical ?? false
+      const ancestors = nodeModulesAncestors(dir, treeInfo?.nodeModulesDirs, canonical)
+      if (ancestors.length > 0) {
+        const localManifestCache = parsedManifestCache ?? new Map<string, CachedPackageManifest>()
+        for (let i = 0; i < parsed.bareImports.length; i++) {
+          const ref = parsed.bareImports[i]!
+          const parsedSpec = parseBareSpecifier(ref.spec)
+          if (!parsedSpec) continue
+          let resolvedBare: string | undefined
+          for (const nmDir of ancestors) {
+            const pkgRoot = `${nmDir}/${parsedSpec.pkgName}`
+            const manifestPath = `${pkgRoot}/package.json`
+            if (onBareCandidateLookup) {
+              onBareCandidateLookup(path, nmDir)
+              onBareCandidateLookup(path, pkgRoot)
+              onBareCandidateLookup(path, manifestPath)
+            }
+            const lookupKey = canonical ? canonicalizeRelPath(manifestPath) : manifestPath
+            let manifestContent =
+              packageManifests?.get(lookupKey) ??
+              packageManifests?.get(manifestPath) ??
+              contents.get(manifestPath)
+            let manifestInRepo = manifestContent !== undefined || Boolean(inRepository?.(manifestPath))
+            if (manifestContent === undefined && resolvePath !== undefined && i < MAX_RESOLVED_REFS) {
+              const resolvedManifest = resolve(manifestPath)
+              if (resolvedManifest !== undefined) {
+                if (exists(resolvedManifest)) manifestInRepo = true
+                manifestContent =
+                  packageManifests?.get(resolvedManifest) ?? contents.get(resolvedManifest)
+              }
+            }
+            // If a nearer package.json exists in the tree but was not loaded
+            // (e.g., past the manifest preload cap or oversized), do not
+            // speculate with fallback entry points or ancestor packages.
+            if (manifestInRepo && manifestContent === undefined) break
+            const bases: string[] = []
+            let allowFallback = true
+            let exactTargetsOnly = false
+            if (manifestContent !== undefined) {
+              const manifest = parsePackageManifest(lookupKey, manifestContent, localManifestCache)
+              if (manifest) {
+                const entry = extractPackageEntryPoints(
+                  manifest,
+                  pkgRoot,
+                  parsedSpec.subpath,
+                  ref.kind
+                )
+                for (const target of entry.targets) bases.push(target)
+                allowFallback = entry.allowFallback
+                exactTargetsOnly = manifest.hasExports
+              }
+            }
+            if (allowFallback) {
+              const defaultBase = parsedSpec.subpath ? `${pkgRoot}/${parsedSpec.subpath}` : pkgRoot
+              if (!bases.includes(defaultBase)) bases.push(defaultBase)
+            }
+
+            const candidates: string[] = []
+            const extensions = exactTargetsOnly ? [""] : IMPORT_EXTENSIONS
+            for (const base of bases) {
+              for (const ext of extensions) {
+                const candidate = base + ext
+                if (!candidates.includes(candidate)) candidates.push(candidate)
+              }
+            }
+            // Check each candidate in strict semantic priority order so an
+            // already-read fallback (e.g. `index.js`) never hides an unread
+            // or oversized `main`/`exports` entry point.
+            for (const candidate of candidates) {
+              if (contents.has(candidate)) {
+                resolvedBare = candidate
+                break
+              }
+              if (inRepository && inRepository(candidate)) {
+                resolvedBare = candidate
+                break
+              }
+              if (onBareCandidateLookup) onBareCandidateLookup(path, candidate)
+              if (resolvePath !== undefined && i < MAX_RESOLVED_REFS) {
+                const viaLookup = resolve(candidate)
+                if (viaLookup !== undefined && exists(viaLookup)) {
+                  resolvedBare = viaLookup
+                  break
+                }
+              }
+            }
+            // Per Node resolution, once a nearest package defines `exports`, a
+            // blocked or unmatched subpath terminates lookup instead of falling
+            // through to an unrelated ancestor package.
+            if (resolvedBare !== undefined || exactTargetsOnly) break
+          }
+          if (resolvedBare !== undefined) enqueue(resolvedBare, cwd)
+        }
+      }
+    }
+
     if (!parsed.isShell) continue
     // Shell `source` and nested commands resolve relative to the invoking
     // working directory first, falling back to the script's own directory,
@@ -5433,7 +6348,7 @@ function localScriptClosureInvocations(
     const children: string[] = []
     const count = shell ? shell.live.length : refs.length
     const usableRef = (candidate: string | null, include: boolean): candidate is string =>
-      candidate !== null && (include || !/(?:^|\/)node_modules\//.test(candidate))
+      candidate !== null && (include || !/(?:^|\/)node_modules\//.test(candidate) || exists(candidate))
     let fromCwd: { hits: Map<number, string>; partial: boolean } | undefined
     if (shell && cwdBase !== undefined) {
       // Look every live ref up from this working dir once, keeping only hits.
@@ -5590,7 +6505,9 @@ export function localScriptClosure(
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
   workingDirs?: readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): string[] {
   const initialCwds = workingDirs && workingDirs.length > 0 ? workingDirs : [undefined]
   const invocations: LocalScriptInvocation[] = []
@@ -5605,7 +6522,9 @@ export function localScriptClosure(
     inRepository,
     resolvePath,
     projectRoots,
-    parseCache
+    parseCache,
+    packageManifests,
+    parsedManifestCache
   ).paths
 }
 
@@ -5616,9 +6535,20 @@ export function installHookClosure(
   inRepository?: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): string[] {
-  return installHookClosureResult(hooks, contents, inRepository, resolvePath, projectRoots, parseCache).paths
+  return installHookClosureResult(
+    hooks,
+    contents,
+    inRepository,
+    resolvePath,
+    projectRoots,
+    parseCache,
+    packageManifests,
+    parsedManifestCache
+  ).paths
 }
 
 function installHookClosureResult(
@@ -5627,7 +6557,9 @@ function installHookClosureResult(
   inRepository?: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): ClosureResult {
   const invocations: LocalScriptInvocation[] = []
   for (const hook of hooks) {
@@ -5644,7 +6576,9 @@ function installHookClosureResult(
     inRepository,
     resolvePath,
     projectRoots,
-    parseCache
+    parseCache,
+    packageManifests,
+    parsedManifestCache
   )
 }
 
@@ -5785,7 +6719,9 @@ export function applyInstallHookCapabilities(
   inRepository: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): void {
   for (const finding of findings) {
     if (!finding.pattern || !INSTALL_HOOK_SHAPE_RULES.has(finding.pattern)) continue
@@ -5804,7 +6740,9 @@ export function applyInstallHookCapabilities(
       inRepository,
       resolvePath,
       projectRoots,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     )
     const files = closure.paths
     const targets = manifestHooks.flatMap((hook) => hook.targets)
@@ -5950,7 +6888,9 @@ export function evaluateGitHookCapabilities(
   inRepository: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const entry of entries) {
@@ -5960,7 +6900,9 @@ export function evaluateGitHookCapabilities(
       inRepository,
       resolvePath,
       projectRoots,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
@@ -5998,7 +6940,9 @@ export function evaluateGitConfigCapabilities(
   inRepository: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const entry of entries) {
@@ -6008,7 +6952,9 @@ export function evaluateGitConfigCapabilities(
       inRepository,
       resolvePath,
       projectRoots,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
@@ -6047,7 +6993,9 @@ export function evaluateNpmExtensionCapabilities(
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
   workingDirsByExtension?: ReadonlyMap<string, string | ReadonlySet<string>>,
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const extFile of extensionFiles) {
@@ -6065,7 +7013,9 @@ export function evaluateNpmExtensionCapabilities(
       resolvePath,
       projectRoots,
       cwds,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     )
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
@@ -6107,7 +7057,9 @@ export function evaluateMcpAndAgentCombos(
   inRepository: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
 
@@ -6123,7 +7075,9 @@ export function evaluateMcpAndAgentCombos(
       inRepository,
       resolvePath,
       projectRoots,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
@@ -6198,7 +7152,9 @@ export function evaluateAgentInstructionCapabilities(
   inRepository: (path: string) => boolean,
   resolvePath?: (path: string) => string | undefined,
   projectRoots?: ProjectRootIndex | readonly string[],
-  parseCache?: Map<string, ParsedScriptRefs>
+  parseCache?: Map<string, ParsedScriptRefs>,
+  packageManifests?: ReadonlyMap<string, string>,
+  parsedManifestCache?: Map<string, CachedPackageManifest>
 ): GitHubFinding[] {
   const findings: GitHubFinding[] = []
   for (const entry of entries) {
@@ -6208,7 +7164,9 @@ export function evaluateAgentInstructionCapabilities(
       inRepository,
       resolvePath,
       projectRoots,
-      parseCache
+      parseCache,
+      packageManifests,
+      parsedManifestCache
     ).paths
     const readable = files.filter((path) => contents.has(path))
     if (readable.length === 0) continue
@@ -6241,16 +7199,13 @@ export function evaluateAgentInstructionCapabilities(
  * (PhantomRaven-style remote tarballs). Name-shape heuristics stay out so
  * legitimate packages such as `payload` or `default-shell` are not escalated.
  */
-export function extractSuspiciousPackageDeps(content: string): string[] {
+export function extractSuspiciousPackageDeps(content: string, inNodeModules = false): string[] {
   const suspicious = new Set<string>()
   try {
     const pkg = JSON.parse(content) as Record<string, unknown>
-    const groups = [
-      pkg.dependencies,
-      pkg.devDependencies,
-      pkg.optionalDependencies,
-      pkg.peerDependencies,
-    ]
+    const groups = inNodeModules
+      ? [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
+      : [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies, pkg.peerDependencies]
     for (const group of groups) {
       if (!group || typeof group !== "object") continue
       for (const [rawName, rawSpec] of Object.entries(group as Record<string, unknown>)) {
@@ -7712,12 +8667,12 @@ function checkTyposquat(packageName: string): string | null {
   return null
 }
 
-function countDependencies(content: string): number {
+function countDependencies(content: string, inNodeModules = false): number {
   try {
     const pkg = JSON.parse(content)
     return (
       Object.keys(pkg.dependencies || {}).length +
-      Object.keys(pkg.devDependencies || {}).length
+      (inNodeModules ? Object.keys(pkg.optionalDependencies || {}).length : Object.keys(pkg.devDependencies || {}).length)
     )
   } catch {
     return 0

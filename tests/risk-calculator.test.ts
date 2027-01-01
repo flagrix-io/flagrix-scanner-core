@@ -7,7 +7,9 @@ import {
   getRiskLevel,
   getSeverityWeight,
   isExecutedConfig,
+  raisesTargetedMediumFloor,
 } from "../src/utils/risk-calculator"
+import { RISK_THRESHOLDS } from "../src/types/index"
 import type { GitHubFinding } from "../src/types/index"
 
 function finding(
@@ -261,5 +263,53 @@ describe("the verdict floor for configs a tool executes", () => {
     expect(isExecutedConfig("proj /.npm-extension.cjs", ["Proj"], { caseInsensitiveRoots: true })).toBe(true)
     expect(isExecutedConfig("a\\b/.npm-extension.mjs", ["a\\b"], { preserveExactPaths: true })).toBe(true)
     expect(isExecutedConfig("a/b/.npm-extension.mjs", ["a\\b"], { preserveExactPaths: true })).toBe(false)
+  })
+})
+
+describe("targeted medium floor for high-signal findings", () => {
+  it("keeps the global low/medium threshold at 0.30", () => {
+    expect(RISK_THRESHOLDS.low).toBe(0.3)
+    expect(getRiskLevel(0.25, [finding("high", "high", "SOME_OTHER_HIGH_RULE")])).toBe("low")
+  })
+
+  it("elevates high-confidence AGENT_INSTRUCTION_SCRIPT_CAPABILITY without tripping executedConfigFloor", () => {
+    const severe: GitHubFinding = {
+      severity: "high",
+      confidence: "high",
+      type: "MALWARE_SIGNATURE",
+      pattern: "AGENT_INSTRUCTION_SCRIPT_CAPABILITY",
+      file: "SKILL.md",
+      description: "Agent instruction file tells the coding agent to run an obfuscated script",
+    }
+    expect(raisesTargetedMediumFloor(severe)).toBe(true)
+    expect(getRiskLevel(0.25, [severe])).toBe("medium")
+    expect(getExecutedConfigFloor(0.25, "medium", [severe])).toBeNull()
+
+    // Non-severe (low/medium) or medium-confidence instruction tracing must stay low.
+    expect(
+      getRiskLevel(0.03, [{ ...severe, severity: "low", confidence: "medium", type: "SUPPLY_CHAIN_RISK" }])
+    ).toBe("low")
+    expect(getRiskLevel(0.15, [{ ...severe, confidence: "medium" }])).toBe("low")
+  })
+
+  it("elevates the three F05 emerging-threat findings at medium/high confidence, never at low confidence", () => {
+    for (const [pattern, file] of [
+      ["AI_INSTRUCTION_INJECTION_HTML_COMMENT", "README.md"],
+      ["ENCODED_SHELL_ONELINER", "README.md"],
+      ["GHA_SECRETS_DUMP", ".github/workflows/ci.yml"],
+    ] as const) {
+      const hit: GitHubFinding = {
+        severity: "high",
+        confidence: "medium",
+        type: "MALWARE_SIGNATURE",
+        pattern,
+        file,
+        description: `Hit ${pattern}`,
+      }
+      expect(raisesTargetedMediumFloor(hit), pattern).toBe(true)
+      expect(getRiskLevel(0.15, [hit]), pattern).toBe("medium")
+      expect(getExecutedConfigFloor(0.15, "medium", [hit]), pattern).toBeNull()
+      expect(getRiskLevel(0.0625, [{ ...hit, confidence: "low" }]), `${pattern} low confidence`).toBe("low")
+    }
   })
 })
